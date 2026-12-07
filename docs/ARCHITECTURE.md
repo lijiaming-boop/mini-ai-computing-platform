@@ -1,287 +1,216 @@
 # Mini AI Computing Platform 架构与数据流
 
-平台提供本地 SQLite 和共享 PostgreSQL 两种部署方式，使用相同的任务服务、Best Fit 调度器和状态转换。**一次释放与由此产生的全部补位必须同时提交。** 下文的单进程图和 SQLite 事务描述对应本地模式。多副本的事务与故障语义见第 6.1 节。[项目需求](REQUIREMENTS.md) · [最终决策](DECISIONS.md)
+平台通过同一个 FastAPI 应用提供 GPU 任务控制台和 HTTP 接口。默认以模拟模式运行，在固定的两个节点上分配逻辑 GPU 卡号。Kubernetes 模式将任务交给 Job 控制器和集群调度器，任务历史保存在 Job 对象中。两种模式由启动配置选择。[运行说明](../README.md) · [应用入口](../app/main.py)
 
 ## 1. 总体架构
 
 ```mermaid
 flowchart TD
-    B["浏览器 · 原生 HTML / CSS / JavaScript"]
-    subgraph APP["单个 FastAPI 进程"]
-        F["静态文件服务"]
-        A["JSON API"]
-        T["任务服务"]
-        P["Best Fit 调度器"]
-        R["SQLite 存储层"]
-        C["固定节点容量"]
-        A --> T
-        T -->|"队列及节点余量"| P
-        T -->|"事务内读写"| R
-        R -->|"构造节点视图"| C
-    end
-    B -->|"页面与静态资源"| F
-    B -->|"同源 HTTP 请求"| A
-    R --> D[("本地 SQLite 文件")]
+    Browser["浏览器控制台"] -->|"同源 HTTP"| Web["FastAPI · 静态资源与 JSON API"]
+    Web -->|"simulation"| Sim["TaskService"]
+    Web -->|"kubernetes"| Cluster["KubernetesTaskService"]
+    Sim -->|"等待队列和空闲卡号"| Planner["plan_allocations"]
+    Sim -->|"事务内读写"| Storage["storage.py"]
+    Storage -->|"默认"| SQLite[("SQLite")]
+    Storage -->|"配置共享数据库时"| PG[("PostgreSQL")]
+    Cluster -->|"创建或挂起 Job，查询 Job、Pod 和 Node"| K8s["Kubernetes API"]
+    K8s --> Controller["Job 控制器和 Kubernetes 调度器"]
+    Controller --> Pods["GPU 工作负载 Pod"]
 ```
 
-图中箭头表示调用或依赖。节点容量固定为 `node-a = 4`、`node-b = 2`。调度器是一次普通函数调用，使用任务服务传入的快照；SQLite 保存排队顺序与实际分配。Kubernetes 设计说明和 1 卡 Job 示例是交付物，运行路径只涉及上图组件。
+| 模式 | 启动配置 | 状态与资源来源 |
+| --- | --- | --- |
+| 本地模拟 | `PLATFORM_BACKEND=simulation`（默认），使用 SQLite | `tasks` 与 `gpu_allocations` 保存任务和卡号。固定容量为 `node-a=4`、`node-b=2`。 |
+| 多副本模拟 | 模拟模式下配置 `PLATFORM_DATABASE_URL` | 所有副本连接同一可写 PostgreSQL 主库和 schema，并使用相同的调度策略。 |
+| Kubernetes | `PLATFORM_BACKEND=kubernetes` | Job 和 Pod 提供任务状态。Node 的可分配量与已绑定 Pod 的请求量提供资源视图。部署清单运行两个无状态 API 副本。 |
+
+模拟模式默认使用 `data/platform.sqlite3`。`PLATFORM_DB_PATH` 可覆盖路径。未设置该变量、默认文件尚未创建且旧版 `data/app.db` 存在时，应用打开旧文件。配置了 PostgreSQL URL 时，模拟任务使用共享数据库。[配置解析](../app/config.py) · [集群部署清单](../deploy/kubernetes/platform.yaml)
 
 ## 2. 模块、接口与职责
 
-| 模块 | 输入、输出与责任 |
+| 模块 | 职责及入口 |
 | --- | --- |
-| 页面层 | 提交名称与申请量，按任务 ID 发起完成或取消。首次打开、手动刷新及写操作成功后，请求一次总览并一起更新任务表与两张节点卡片。区分已受理排队、无效输入、状态冲突和请求失败。 |
-| API 层 | 校验 JSON 以及路径参数，将请求交给任务服务，把领域结果映射为下表的 HTTP 响应。数量须为 1–4 的 JSON 整数，拒绝布尔值、字符串与小数；名称去除首尾空白后须非空。 |
-| 任务服务 | 编排提交、完成、取消和查询。决定事务起止、合法状态转换及何时调度。向存储层传递同一个事务连接，将调度器返回的分配方案写入数据库，提交后返回结果。 |
-| 调度器 | 输入按入队顺序排列的等待任务，以及各节点空闲卡数。输出有序的“任务 ID、节点名”集合。每选中一项即扣减本轮工作副本中的余量。对候选节点按“放入后的余量、节点名”升序选择；放不下则继续扫描，保留等待任务之间的顺序。 |
-| 存储层 | 封装请求级连接、读写事务、按 ID/状态查询、带原状态条件的任务更新和节点聚合。提供“载入等待队列及节点视图”“应用分配”“读取总览”等接口。只有事务外层有权提交，内部读写方法沿用调用方的连接。 |
-
-调度器只处理任务与容量，pytest 可直接用“两台节点分别剩 2 卡和 1 卡”的输入验证 3 卡任务继续排队。提交、完成和取消后的补位共用同一条规则。HTTP 校验失败、数据库回滚、调度策略选错节点也能分别定位。
+| [页面与交互](../app/static/app.js) | 提交任务、完成或取消、刷新总览、筛选和查看详情。 |
+| [浏览器调度推演](../app/static/scheduler-model.js) | 模拟模式根据快照与历史运行时长估算占用、补位和等待时间。 |
+| [HTTP API](../app/api.py) | 校验路径和请求体，调用启动时选定的服务，将业务异常转换为 HTTP 响应。 |
+| [模拟任务服务](../app/service.py) | `submit()`、`finish()` 与启动恢复调用同一个 `schedule()`，把分配结果写入调用方的事务。 |
+| [模拟调度器](../app/scheduler.py) | `plan_allocations()` 输入按 ID 排序的等待任务、逐节点空闲卡号、节点容量和策略，返回有序的任务、节点与卡号。 |
+| [模拟存储层](../app/storage.py) | `transaction()` 管理连接和事务。存储函数查询队列、按原状态更新任务并读写卡号。 |
+| [Kubernetes 任务服务](../app/kubernetes_service.py) | 构造和提交 Job，通过 Job 与所属 Pod 推导任务状态，并用 Node 和 Pod 构建资源视图。 |
 
 ### HTTP 接口约定
 
-| 请求 | 成功响应 | 边界 |
+| 请求 | 成功响应 | 主要边界 |
 | --- | --- | --- |
-| `POST /api/tasks` | 201，返回新任务在本次调度后的记录 | 资源不足也成功创建，状态为 `QUEUED`。非法参数含 5 卡申请返回 422，不创建任务。 |
-| `GET /api/overview` | 200，同一快照的 `tasks` 和 `nodes` | 页面总览入口。任务含 ID、名称、申请量、状态、当前节点；节点含容量、已用与空闲量。 |
-| `GET /api/tasks`、`GET /api/nodes`、`GET /api/tasks/{id}` | 200，返回任务列表、节点列表或任务详情 | 每次请求独立读取。格式合法但不存在的任务 ID 返回 404。 |
-| `POST /api/tasks/{id}/complete`、`POST /api/tasks/{id}/cancel` | 200，返回该任务终态记录 | 不存在返回 404；非法转换返回 409；同一终态动作重试返回原记录。完整矩阵见第 5 节。 |
+| `POST /api/tasks` | 201，返回调度后的模拟任务或已创建的 Job 任务 | `name` 去除首尾空白后须非空，`gpu_count` 必须是 1–4 的 JSON 整数。无效参数或提交键返回 422。同键异参返回 409。 |
+| `GET /api/overview` | 200，返回 `tasks` 与 `nodes` | 模拟模式从同一数据库快照读取并返回 `scheduling_policy`。Kubernetes 模式返回 `backend: "kubernetes"`，Job、Pod 与 Node 来自多次集群 API 请求。 |
+| `GET /api/tasks`、`GET /api/nodes`、`GET /api/tasks/{id}` | 200，返回任务列表、节点列表或任务详情 | 合法但不存在的任务 ID 返回 404。任务 ID 路径参数必须是 1 到 `2^63−1` 的整数。 |
+| `POST /api/tasks/{id}/complete`、`POST /api/tasks/{id}/cancel` | 200，返回任务记录 | 不存在返回 404，非法状态转换返回 409。模拟模式可手动完成。Kubernetes 模式由 Job 控制器确认完成，取消过程可能先返回 `CANCELING`。 |
+| `GET /readyz` | 204 | Kubernetes 模式通过列举任务命名空间内的平台 Job 检查就绪。 |
 
-## 3. 五条主链路的数据流
+`Idempotency-Key` 为可选提交请求头，接受 1–128 个 ASCII 字符，允许字母、数字和 `._:-`。模拟模式比较规范化后的名称与 GPU 数量。同键同参返回已有任务的当前记录，即使任务已进入终态也保留原 ID。省略键会创建新任务。数据库繁忙和集群 API 请求失败等已处理的故障返回 503。[路由和错误映射](../app/api.py) · [提交逻辑](../app/service.py)
 
-下面的“存储”包含存储层与其 SQLite 连接。“重调度”统一指在当前写事务读取等待队列和节点余量、调用纯调度器、写入获配任务的状态与节点。所有写路径在成功提交后才响应；任何一步失败都不能留下部分分配。
+### 页面同步与预测
 
-### 3.1 提交任务
+`app.js` 在打开页面、手动刷新及写操作成功后请求 `/api/overview`。默认每 2 秒轮询一次，隐藏标签页会暂停定时轮询，读取失败时指数退避。页面只应用最新发起的总览请求结果，写操作成功后可通过 `BroadcastChannel` 通知其他标签页刷新。提交尚未成功时，当前页面以相同请求体重试会沿用原提交键。[页面同步和提交](../app/static/app.js)
+
+模拟模式使用 `gpu_ids` 显示当前分配，基于已完成任务的运行时长中位数或页面配置的默认时长推演等待。预测作为界面提示，实际状态与分配以 API 返回为准。Kubernetes 模式展示 Job 的状态和等待原因，节点视图显示 GPU 请求量。[浏览器调度模型](../app/static/scheduler-model.js)
+
+## 3. 模拟任务的写入、查询与恢复
+
+### 3.1 提交、完成与取消
+
+SQLite 在写请求开始时执行 `BEGIN IMMEDIATE`。PostgreSQL 在读取任务与资源前取得事务级 advisory lock。`TaskService.submit()` 和 `finish()` 都在退出写事务之后返回响应。[事务入口](../app/storage.py) · [任务服务](../app/service.py)
 
 ```mermaid
 sequenceDiagram
-    participant U as 页面
-    participant A as API
-    participant S as 任务服务
-    participant R as 存储
-    participant P as 调度器
-    U->>A: 提交名称和 GPU 数量
-    alt 参数无效
-        A-->>U: 422，无数据库写入
-    else 参数有效
-        A->>S: 创建任务
-        S->>R: BEGIN IMMEDIATE，取得写事务
-        S->>R: 插入 QUEUED，生成任务 ID
-        S->>R: 读取有序队列及逐节点余量
-        R-->>S: 含本次新任务的事务内快照
-        S->>P: 计算本轮分配
-        P-->>S: 有序的任务与节点配对
-        S->>R: 写入获配项，读取新任务结果
-        S->>R: COMMIT
-        S-->>A: 已提交的任务记录
-        A-->>U: 201，RUNNING 或 QUEUED
+    participant API as HTTP API
+    participant S as TaskService
+    participant DB as 存储事务
+    participant P as plan_allocations
+    API->>S: 提交、完成或取消
+    S->>DB: 开启写事务并取得写锁
+    alt 首次提交
+        S->>DB: 插入 QUEUED，记录可选提交键
+    else 合法的首次状态转换
+        S->>DB: 写入终态与结束时间，清空节点并删除任务卡号
     end
+    S->>DB: 读取按 ID 排序的等待队列与当前空闲卡号
+    S->>P: 根据节点容量和策略计算本轮分配
+    P-->>S: 任务 ID、节点、卡号
+    S->>DB: 写入 RUNNING、启动时间和卡号
+    S->>DB: 读取结果并提交
+    S-->>API: 返回 201 或 200
 ```
 
-即使新任务立即运行，插入与获配也在一次事务内完成。其他连接只看到最终提交的状态。
+有状态变化时，更新任务、释放卡号、给等待任务补位及记录时间戳在同一个写事务内提交。取消排队任务也会重调度，移除队首可解除 FIFO 阻塞或解除公平回填的卡号预留。命中同键同参提交或重复同一终态操作时，服务直接返回已有记录。非法转换返回 409，异常中的写事务整体回滚。[状态转换与补位](../app/service.py) · [分配和释放 SQL](../app/storage.py)
 
-### 3.2 查询任务与节点
+### 3.2 查询总览
 
-```mermaid
-sequenceDiagram
-    participant U as 页面
-    participant A as API 和任务服务
-    participant R as 存储
-    U->>A: GET /api/overview
-    A->>R: BEGIN，开启只读事务
-    A->>R: 读取任务列表，首次读取确定快照
-    A->>R: 同一连接汇总 RUNNING 并补齐两个节点
-    R-->>A: 已取出的任务和节点数据
-    A->>R: 结束只读事务，释放连接
-    A-->>U: 200，返回同一快照
-    U->>U: 同时更新任务列表与节点余量
-```
+`TaskService.overview()` 在同一个读事务内读取任务与卡号，再构建节点视图。两个查询共享数据库快照，所以完成操作与补位只会一起出现在下一次可见的快照中。单独调用任务或节点接口时，每个请求各自读取。[总览实现](../app/service.py)
 
-详情和单独列表接口只读取各自所需的数据。总览使用一个响应，避免两个 GET 之间恰好完成一次任务，导致页面把旧任务列表配上新余量。若多个刷新请求重叠，页面只应用最新发起的刷新结果。
+例如 A（4 卡）和 B（2 卡）占满节点，C（1 卡）排队。完成 A 后，C 在 `node-a` 运行。其他连接看到的余量从 `(0, 0)` 直接变为 `(3, 0)`。再次完成 A 返回原终态，C 的卡号和占用保持一致。[HTTP 验收用例](../tests/test_api.py)
 
-### 3.3 手动完成任务
+### 3.3 启动与重启
 
-```mermaid
-flowchart TD
-    A["页面发起完成，API 传入任务 ID"] --> B["任务服务开启 BEGIN IMMEDIATE"]
-    B --> C{"存储读到的原状态"}
-    C -->|"不存在"| E["结束事务，返回 404"]
-    C -->|"QUEUED 或 CANCELED"| F["结束事务，返回 409"]
-    C -->|"COMPLETED"| G["结束事务，返回原记录 200"]
-    C -->|"RUNNING"| H["存储写 COMPLETED，清当前节点，记结束时间"]
-    H --> I["存储读取队列和新余量，调度器计算补位"]
-    I --> J["存储写入全部获配项，任务服务提交"]
-    J --> K["API 返回 200，页面重读总览"]
-```
+`storage.initialize()` 在写事务中建立或校验结构。SQLite 校验数据库、主键和外键，初始化后启用 WAL。两种数据库都校验任务状态、时间戳、实际分配数量与节点。旧版本的运行任务按 ID 顺序补齐逻辑卡号，原节点与时间戳保留。迁移失败会回滚当次事务并阻止启动。[初始化与恢复](../app/storage.py)
 
-任务离开 `RUNNING` 后，该任务占用的卡便从事务内的节点聚合中扣除。A 的卡已重新分给 C 后，再次完成 A 只读取原终态，既不修改时间戳，也不启动新一轮调度。
+存储就绪后，`TaskService.initialize()` 在另一个写事务中用当前策略重新检查等待队列。已分配的卡号仍由原任务占用，所以正常重启和切换调度策略都能从持久化状态继续处理已有队列。[启动调度](../app/service.py) · [恢复验收](../tests/test_recovery.py) · [卡号迁移验收](../tests/test_scheduling_api.py)
 
-### 3.4 取消任务
+## 4. 模拟存储与调度策略
 
-```mermaid
-flowchart TD
-    A["页面发起取消，API 传入任务 ID"] --> B["任务服务开启 BEGIN IMMEDIATE，存储读取任务"]
-    B --> C{"原状态"}
-    C -->|"不存在或已完成"| D["结束事务：不存在 404，已完成 409"]
-    C -->|"CANCELED"| E["结束事务，返回原记录 200"]
-    C -->|"QUEUED"| F["存储写 CANCELED 和结束时间，退出队列"]
-    C -->|"RUNNING"| G["存储写 CANCELED，清当前节点，记结束时间"]
-    G --> H["存储读队列与余量，调度器计算，存储写入获配项"]
-    F --> I["任务服务提交，API 返回 200"]
-    H --> I
-    I --> J["页面重读总览"]
-```
+### 4.1 持久化结构与节点视图
 
-等待任务从未占卡，取消它不产生可分配资源。运行中任务取消后，释放和补位使用同一个连接和事务。
+| 结构 | 持久化内容与约束 |
+| --- | --- |
+| `tasks` | ID、名称、申请量、状态、当前节点、创建／启动／结束时间与可选 `submission_key`。仅 `RUNNING` 任务持有节点。SQLite 使用自增整数主键，PostgreSQL 使用 `BIGINT` identity 主键。 |
+| `gpu_allocations` | 每张已分配逻辑卡对应一行 `(node_id, gpu_id, task_id)`。主键 `(node_id, gpu_id)` 保证同一张卡只能分给一个任务。`task_id` 外键指向任务。 |
+| 索引 | `(status, id)` 支持等待队列，`(status, node_id)` 支持按状态与节点查询，`(task_id, gpu_id)` 用于读取任务卡号。非空 `submission_key` 有唯一索引。 |
 
-### 3.5 进程重启与恢复
+任务队列是 `tasks` 中按持久化 ID 升序排列的 `QUEUED` 记录。查询时，运行任务的 `gpu_ids` 来自分配表，其余任务返回空列表。节点的 `used` 来自已分配卡号，`free` 包含全部空闲卡，`available_to_new` 表示考虑当前队首和策略后，新任务可使用的空闲卡数。[表结构和节点查询](../app/storage.py) · [响应模型](../app/models.py)
 
-```mermaid
-sequenceDiagram
-    participant A as FastAPI 启动过程
-    participant R as 存储
-    participant D as SQLite 文件
-    participant U as 页面
-    A->>R: 解析持久化路径，打开数据库
-    alt 首次使用新库
-        R->>D: 在写事务内创建表和索引并提交
-    else 重启已有库
-        R->>D: 在读事务读取结构、任务及节点聚合
-        D-->>R: 原 ID、状态、节点与持久化顺序
-        R->>D: 结束读事务
-    end
-    R-->>A: 数据库就绪
-    U->>A: 请求总览
-    A->>R: 按正常查询链路读取快照
-    A-->>U: 原任务与节点占用
-    U->>A: 完成重启前的运行任务
-    A->>R: 按完成链路释放并调度原等待队列
-    A-->>U: 提交成功，返回 200
-```
+### 4.2 策略与卡号选择
 
-使用配置解析出的固定绝对路径；启动日志记录该路径，默认位置相对项目数据目录确定。读库或结构校验失败时报告错误，保留原文件。正常重启不重插任务、不清空节点，也无需重放完成事件。排队顺序来自持久化 ID，节点占用可重新汇总。上一次操作要么已连同补位一起提交，要么整体回滚。重启验收使用同一数据文件，空集群演示使用另一份文件。
+默认策略为 `fair_backfill`，可用 `GPU_SCHEDULING_POLICY` 配置。候选节点必须能单独容纳任务。对候选节点，调度器选择分配后可用余量最小的节点，余量相同时选择名称排序靠前的节点。每次分配都会从本轮工作集合中移除相应卡号。[策略配置](../app/main.py) · [调度算法](../app/scheduler.py)
 
-## 4. 数据模型与节点视图
+| 策略 | 本轮遇到首个放不下的任务 |
+| --- | --- |
+| `fifo` | 停止扫描，后续任务等待。 |
+| `greedy_backfill` | 继续扫描后续任务，可使用剩余的所有空闲卡。 |
+| `fair_backfill`（默认） | 为这个任务选择总容量最小且能承接它的节点，平局按节点名。假设它需要 `k` 张 GPU，则在该节点保护编号 `0` 至 `k−1` 的卡。本轮后续任务只能使用未被保护的空闲卡。 |
 
-### 4.1 持久化任务表 `tasks`
+公平回填的预留由等待队列和节点容量推导。每轮重新调度时，前序任务仍可先尝试任何能承接它的节点。卡号分配优先选择最小的足够长的连续空闲段，按低编号取卡。单段不足时，先取最长段，再处理剩余需求。详见 `backfill_slots()` 和 `choose_gpu_ids()`。[卡号选择实现](../app/scheduler.py)
 
-| 字段 | 类型与约束 | 含义 |
-| --- | --- | --- |
-| `id` | SQLite `INTEGER PRIMARY KEY AUTOINCREMENT` | 唯一任务 ID，同时作为入队序号。写事务插入时由数据库生成。 |
-| `name` | TEXT，非空，去除首尾空白后有内容 | 任务显示名，可重名，后续操作统一使用 ID。 |
-| `gpu_count` | INTEGER，非空，校验整型及 1–4 范围 | 申请的整卡数；API 先做严格类型校验，存储层再约束有效值。 |
-| `status` | TEXT，非空，限制为四个约定值 | 初始为 `QUEUED`。 |
-| `node_id` | 可空 TEXT | 仅 `RUNNING` 时必填且限 `node-a`、`node-b`，其余状态必须为空。表示当前分配。 |
-| `created_at` | 非空 UTC 时间文本 | 接受并创建任务的时间，用于展示。 |
-| `started_at` | 可空 UTC 时间文本 | 首次获配时填写；运行过的任务进入终态后保留。 |
-| `finished_at` | 可空 UTC 时间文本 | 完成或取消时填写，两种终态均有值。终态重试不改写。 |
-
-数据库约束覆盖合法状态、申请量和“运行状态 ↔ 合法节点名”的关系，显式处理空值。跨任务的节点容量上限由写事务内的调度规则保证。拟设两个复合索引：`(status, id)` 支持等待队列按序扫描，`(status, node_id)` 支持运行任务逐节点汇总。单任务查找使用主键。
-
-**队列是任务表的一个有序子集。** 取出所有 `QUEUED` 行，按 `id` 升序扫描；跳过本轮放不下的任务时保留原 ID。并发提交按成功写入数据库的顺序确定先后，不比较客户端时钟。序号允许有空洞，重启和时间戳相同都不影响顺序。[SQLite 主键分配说明](https://www.sqlite.org/autoinc.html)
-
-### 4.2 计算节点视图
-
-以固定节点清单为基准，按 `node_id` 汇总 `RUNNING` 行的 `gpu_count`。没有匹配行的节点也返回，已用量取零。响应中 `capacity` 为配置容量，`used` 为该节点的汇总值，`free = capacity − used`。始终满足 `0 ≤ used ≤ capacity`。数据库只持久化任务及其分配；调度器本轮用来试放任务的余量副本在调用结束后丢弃。
-
-例如 A（4 卡）和 B（2 卡）占满两节点，C（1 卡）排队。完成 A 后，一次提交使 A 进入终态、C 在 `node-a` 运行。对其他连接，可观察的空闲量从 `(0, 0)` 变成 `(3, 0)`，不会读到释放一半的 `(4, 0)`。
-
-## 5. 状态机与重复操作
+## 5. 模拟任务状态与重试
 
 ```mermaid
 stateDiagram-v2
     [*] --> QUEUED
-    QUEUED --> RUNNING : 调度获配
-    QUEUED --> CANCELED : 用户取消
-    RUNNING --> COMPLETED : 用户完成
-    RUNNING --> CANCELED : 用户取消
-    note left of QUEUED
-        手动完成返回 409
-    end note
-    note right of COMPLETED
-        重复完成返回 200
-        取消返回 409
-    end note
-    note right of CANCELED
-        重复取消返回 200
-        完成返回 409
-    end note
+    QUEUED --> RUNNING: 获配节点和卡号
+    QUEUED --> CANCELED: 用户取消
+    RUNNING --> COMPLETED: 用户完成
+    RUNNING --> CANCELED: 用户取消
 ```
 
-| 请求时状态 | 完成 | 取消 |
+| 当前状态 | 完成 | 取消 |
 | --- | --- | --- |
-| `QUEUED` | 409，状态不变 | 200，退出队列并成为 `CANCELED` |
-| `RUNNING` | 200，成为 `COMPLETED`，释放并调度 | 200，成为 `CANCELED`，释放并调度 |
-| `COMPLETED` | 200，返回原结果 | 409，保留原终态 |
-| `CANCELED` | 409，保留原终态 | 200，返回原结果 |
+| `QUEUED` | 409，状态不变 | 200，退出队列并触发重调度 |
+| `RUNNING` | 200，写入 `COMPLETED`，释放并补位 | 200，写入 `CANCELED`，释放并补位 |
+| `COMPLETED` | 200，返回原记录 | 409，状态不变 |
+| `CANCELED` | 409，状态不变 | 200，返回原记录 |
 
-404 表示 ID 对应的记录不存在。200 重试返回原任务 ID、终态与原时间戳。完成与取消同时到达同一运行任务时，先提交者确定终态，后一个相反动作返回 409。
+完成与取消同时到达同一运行任务时，先提交的操作确定终态，另一个相反动作返回 409。重复终态操作返回原时间戳。提交响应丢失后，客户端可用同一个 `Idempotency-Key` 和原参数重新提交，以获取原任务的当前记录。[状态机与验证](../app/service.py) · [并发测试](../tests/test_concurrency.py)
 
-## 6. 并发、快照与失败语义
+## 6. 模拟模式的并发、快照与失败语义
 
-- **写路径。** 同步请求内独占一个连接，在查任务或读余量前执行 `BEGIN IMMEDIATE`。在此事务内读原状态、执行转换、按需读取队列和容量、计算并写入所有分配、取回结果并提交。获配更新带上“仍为 QUEUED”的原状态条件，更新数异常时整笔回滚。SQLite 的写事务负责串行化，网络收发、页面刷新和其他慢操作均在事务外。
-- **争最后一张卡。** 假设两节点空闲量为 `(1, 0)`。请求甲先取得写事务，分配后提交。请求乙若遇写锁则有限等待；它取得写事务之后才读取占用，因此看到 `(0, 0)` 并提交等待任务。甲乙任一方都可能先运行，两次合法提交均生成 ID。若第一个写事务回滚，下一请求看到回滚后的容量。
-- **只读快照。** 使用本地文件和 WAL 模式，读请求显式开启短读事务；第一次读取确定快照。整个总览的任务列表和两个节点视图共享该快照，取出数据后结束事务。写入期间已有读者可继续看到旧的完整状态，新读者在提交后看到新的完整状态。[SQLite 事务](https://www.sqlite.org/lang_transaction.html) · [隔离与快照](https://www.sqlite.org/isolation.html)
-- **失败与重试。** 持续争锁超时返回 503。已提交但 HTTP 响应丢失时，完成和取消可按原 ID 和动作重试，提交任务可用原 `Idempotency-Key` 和原参数重试。正常两个独立提交争最后一张卡的验收结果为一个运行、一个排队。
+| 边界 | 本地 SQLite | 共享 PostgreSQL |
+| --- | --- | --- |
+| 写入 | 每次请求使用独立连接。`BEGIN IMMEDIATE` 在读取原状态和余量前取得写锁。 | 写事务使用 `READ COMMITTED`，在读取业务数据前取得固定的 `pg_advisory_xact_lock`。等待锁结束后的查询能看到前一个写事务的提交。 |
+| 读快照 | 短读事务在第一次读取时确定快照。WAL 允许读者继续看到写入前的完整状态。 | `REPEATABLE READ READ ONLY` 让任务与节点读取共享同一快照。 |
+| 等待与失败 | SQLite 连接的等待上限为 3 秒。请求中的忙锁或锁定异常映射为 503。 | 连接和锁等待均配置 3 秒超时。写事务设置 30 秒事务内空闲超时。已处理的连接或锁异常映射为 503。 |
+| 启动与恢复 | 建表、迁移和检验在写事务中执行，之后用当前策略重扫队列。 | 初始化和启动调度也使用同一 advisory lock 协议。所有副本使用相同的存储与策略配置。 |
+
+每次释放与由此产生的全部补位作为一个事务提交。更新带有原状态条件，卡号主键防止重复分配。[数据库事务与错误映射](../app/storage.py)
 
 ### 6.1 共享 PostgreSQL 的多副本模式
 
-每个 API 进程连接同一个可写主库与 schema。集群只有两台固定节点，一次释放可能使队列中多个任务获配，因此所有业务写事务共用一个固定的事务级 advisory lock。每个请求在自己的连接上取得锁后才读取任务、等待队列和余量。写事务使用 `READ COMMITTED`，在锁等待期间先行提交的分配会出现在随后的查询中。启动建表也遵守同一锁协议。增加副本可扩展请求处理与读取能力，集群写入吞吐受单轮调度事务耗时约束。[PostgreSQL 锁机制](https://www.postgresql.org/docs/current/explicit-locking.html)
+副本共享同一套任务、卡号与去重键。请求在事务开始阶段取得同一把写锁，所以两个副本同时争最后 1 张卡时，先提交者获配，随后取得锁的副本读到已更新的余量。增加副本可以分担请求和读流量，调度写入仍按事务串行化。若写入期间数据库会话断开，未提交的任务状态与卡号变更一起回滚。[双进程验收](../tests/test_replicas.py)
 
-获配更新只匹配 `QUEUED` 行，终态更新只匹配刚读取的原状态。重复取消直接返回第一次取消保存的记录；完成与取消竞争时，后到的相反动作返回 409。释放、全部补位、时间戳和提交键在同一次提交中生效。提交键有数据库唯一索引，复用键时核对规范化的任务名称和 GPU 数量。事务结束释放锁，写入期间会话中断会回滚未提交的变更。若提交已生效但响应丢失，另一副本可以据键或任务 ID 查到已提交的结果。
+## 7. Kubernetes Job 执行路径
 
-等待数据库锁超过 3 秒时，请求返回 503。写事务持锁后若客户端失联且数据库会话一直空闲，PostgreSQL 在 30 秒的事务内空闲超时后终止会话并回滚。总览使用可写主库上的 `REPEATABLE READ READ ONLY` 事务，任务列表与节点汇总来自同一快照。这里的一致性覆盖数据库中的模拟任务和 GPU 分配；将来若接入真实执行器，还需为外部启动与终止命令定义投递和去重协议。[PostgreSQL 事务隔离](https://www.postgresql.org/docs/current/transaction-iso.html)
+`KubernetesTaskService.submit()` 使用 Kubernetes Python 客户端创建一个 `batch/v1 Job`。Job 的目标成功次数与并行度均为 1，默认工作负载运行 `nvidia-smi -L`。容器的 `requests["nvidia.com/gpu"]` 和 `limits["nvidia.com/gpu"]` 均取用户申请量。Pod 的节点由 Kubernetes 调度器选择，设备分配取决于集群 GPU 运行时和设备插件。[Job 构造](../app/kubernetes_service.py) · [部署与实卡验收](kubernetes.md)
 
-## 7. 目标仓库目录
+有提交键时，服务以键的 SHA-256 摘要生成确定的任务 ID 和 Job 名称，并保存完整摘要以处理碰撞。副本同时创建同名 Job 时，成功创建的对象是唯一记录。遇到名称冲突时重读 Job，并核对归属、提交键摘要、名称与 GPU 数量。同键同参返回原任务的当前状态，冲突请求返回 409。Job 保留期间，重启后的副本仍可查询任务和识别对应的重试。[集群幂等提交](../app/kubernetes_service.py)
 
-以下为最终交付布局，业务模块与测试文件在后续开发中建立。本次设计文档与仓库已有的决策记录位于同一目录。
+| API 状态 | 当前实现的判定 |
+| --- | --- |
+| `QUEUED` | Job 已创建，等待 Pod 创建、调度、启动或控制器确认运行结果。可从 Pod 条件或容器等待状态得到原因。 |
+| `RUNNING` | 所属 Pod 为运行态，且工作负载容器已进入运行。节点取自 Pod。 |
+| `COMPLETED`、`FAILED` | Job 的 `Complete=True` 或 `Failed=True` 决定终态。 |
+| `CANCELING`、`CANCELED` | 取消附带 Job 的 `resourceVersion` 并设置 `spec.suspend=true`。修改冲突后重读 Job，取消路径最多尝试三轮。Job 出现 `Suspended=True`、没有未终态 Pod，且 Job 的 `active` 与 `terminating` 均为空或 0 时，返回 `CANCELED`。 |
+
+Kubernetes 模式的 `/complete` 仅对已经 `COMPLETED` 的 Job 返回 200 并回显当前状态，其余状态返回 409。重复取消正在取消或已取消的任务返回当前记录。已经结束或进入成功／失败收尾的 Job 拒绝新的取消请求。[状态推导和取消](../app/kubernetes_service.py)
+
+`/api/overview` 先读取跨命名空间的 Pod，再结合任务命名空间的 Job 与 Node 清单。节点容量取自 `status.allocatable`。使用量包含所有命名空间中已绑定且未终止的 Pod 的有效 GPU 请求，考虑初始化容器、可重启边车与 Pod overhead。空闲量按 `max(0, capacity − used)` 计算。在 Job、Pod、Node 分别读取期间，控制器仍可能推进状态，因此页面可短暂看到不同时间的视图。这里统计资源请求量，实卡占用可通过工作负载日志核对。[资源统计实现](../app/kubernetes_service.py) · [集群资源视图验收](../tests/test_kubernetes.py)
+
+随附部署通过 ClusterIP Service 暴露 API，给平台 ServiceAccount 授予任务命名空间内的 Job 读写权限和集群级 Node、Pod 列表权限。两个 API 副本共读同一批 Job，Job Pod 关闭 ServiceAccount 令牌自动挂载。[部署与就绪探针](../deploy/kubernetes/platform.yaml) · [RBAC](../deploy/kubernetes/rbac.yaml)
+
+## 8. 仓库目录
 
 ```text
-mini-ai-computing-platform/
-  README.md
-  requirements.txt
-  app/
-    __init__.py
-    main.py
-    api.py
-    models.py
-    service.py
-    scheduler.py
-    storage.py
-    config.py
-    static/
-      index.html
-      app.js
-      styles.css
-  tests/
-    conftest.py
-    test_scheduler.py
-    test_api.py
-    test_concurrency.py
-    test_recovery.py
-  docs/
-    REQUIREMENTS.md
-    REQUIREMENTS_DISCUSSION.md
-    CPP_EVALUATION.md
-    CPP_VS_PYTHON.md
-    DECISIONS.md
-    ARCHITECTURE.md
-    kubernetes.md
-    AI_USAGE.md
-  examples/
-    kubernetes/
-      gpu-job.yaml
-  data/                         （运行时本地目录）
+app/
+  main.py、config.py、api.py、models.py
+  service.py、storage.py、scheduler.py
+  kubernetes_service.py
+  static/
+    index.html、app.js、scheduler-model.js、styles.css
+deploy/kubernetes/       API Deployment、Service、RBAC 与 Kustomize
+examples/kubernetes/     单卡 Job 示例
+tests/                   API、并发、多副本、恢复、调度、集群和页面验收
+docs/                    架构、历史决策、需求与集群部署说明
+data/                    本地 SQLite 运行时目录，由应用按需创建
 ```
 
-`app/main.py` 负责入口、启动检查和静态挂载，`config.py` 定义容量和数据路径，`models.py` 定义状态与接口数据结构。API、事务编排、纯调度、数据库访问分别归入同名职责模块。`app/static/` 保存同源页面，`tests/` 用 pytest 覆盖核心、HTTP、并发与恢复，共享夹具为每项测试创建独立临时数据库。`docs/` 保存需求、决策、设计及 AI 使用说明；`examples/kubernetes/` 保存示例。默认本地数据文件为 `data/platform.sqlite3`，运行数据及 WAL 辅助文件不纳入版本控制。
+## 9. 风险与验收场景
 
-## 8. 风险与测试对应
+### 9.1 核对余量（2，1）
 
-| 风险 | 可复现的测试及通过标准 |
+默认公平回填下，从空集群依次提交 1 卡和 2 卡。1 卡任务占 `node-b` 的 GPU 0，2 卡任务占 `node-a` 的 GPU 0、1。此时两节点的 `free` 是 `(2, 1)`，空闲卡号分别为 `[2, 3]` 和 `[1]`。再提交 3 卡任务，任一节点都无法单独承接，任务保持 `QUEUED`。调度器在 `node-a` 预留 GPU 0–2，此后两节点的 `available_to_new` 均为 1。
+
+| 策略与布局 | 紧接着提交 1 卡的结果 |
 | --- | --- |
-| 错用集群总量、Best Fit 选错节点或队首阻塞 | 空集群申请 2 卡应落 `node-b`。余量 `(2, 1)` 时先提交 3 卡、再提交 1 卡：前者保持等待，后者落 `node-b`。同一轮有多个可运行任务时，逐项扣减本轮余量。 |
-| 并发超分或总览混入两个时刻的数据 | 用同一临时文件、独立请求及连接同时争最后 1 卡，断言两个 ID、一个运行、一个等待。在读总览的两步之间让另一连接提交完成与补位，断言本次快照内按任务重算的各节点占用等于返回的节点值，下次总览能看到新状态。 |
-| 已释放的卡被再次释放，或非法操作改写状态 | 执行需求场景 1–6。重点复查 A 完成后 C 的节点、再次完成 A 后空闲量仍为 `(3, 0)`；分别重复取消运行中与等待中的任务。同一动作重试保持原时间戳。5 卡/空名称返回 422、未知 ID 返回 404、相反终态动作返回 409，均无额外占用变化。 |
-| 更新终态和补位之间出错，留下半笔分配 | 在测试中让写入补位结果抛出异常。另开连接读取，A 应仍为运行态、C 应仍在排队，两个节点仍满载。去掉故障后重试，才能一次性看到 A 完成和 C 获配。 |
-| 重启丢任务、重复分配或改变队列顺序 | 占满节点后以相同显示名称提交两个先后入队的 4 卡任务，记下 ID。关闭应用，使用同一文件创建新应用，先核对任务与余量，再完成占 4 卡的原任务；较早的等待 ID 获配，较晚的继续排队。另用原始 4→2→1 卡演示验证恢复后的补位和终态重试。 |
+| 默认公平回填，`node-a` 空闲 GPU 2、3 | 两节点各有 1 张卡可回填，按节点名打破平局，分到 `node-a` 的 GPU 3。实际空闲量变成 `(1, 1)`。 |
+| 默认公平回填，`node-a` 空闲 GPU 0、1 | 两张空闲卡都供 3 卡任务预留。1 卡任务分到 `node-b` 的 GPU 1，实际空闲量变成 `(2, 0)`。要复现这个布局，可在原有 1 卡和 2 卡任务之后，再提交一个占 `node-a` GPU 2、3 的 2 卡任务，然后完成占 GPU 0、1 的 2 卡任务。 |
+| 贪心回填 | 两种布局下都选择分配后余量最小的 `node-b`，分到 GPU 1。 |
+| 严格 FIFO | 两种布局下都等待队首，1 卡任务也进入 `QUEUED`。 |
+
+空集群单独提交一个 2 卡任务时，仍会优先落到 `node-b`。验证时从 `/api/tasks` 读任务的节点与卡号，从 `/api/overview` 区分实际空闲与可供新任务使用的卡数。[API 场景](../tests/test_api.py) · [策略切换场景](../tests/test_scheduling_api.py)
+
+### 9.2 并发与故障验收
+
+| 风险 | 仓库中的验收 |
+| --- | --- |
+| 超分、重复释放或总览混入两个时刻 | 并发争最后 1 卡仅一个任务获配。同一任务只能写入一个终态。在已有读快照中触发释放，任务与节点仍保持一致。[SQLite 并发用例](../tests/test_concurrency.py) |
+| 释放后补位失败或数据库连接中断 | 注入补位故障，事务须保留原运行任务、原等待任务和 GPU 占用。两个真实 Uvicorn 进程的 PostgreSQL 用例验证会话中断和事务回滚。[回滚与多副本](../tests/test_replicas.py) |
+| 旧库和重启导致卡号漂移 | 验证旧库补齐卡号、重启保留 ID 和仍在运行的卡号，以及按持久化顺序补位。[恢复用例](../tests/test_recovery.py) · [卡号与策略用例](../tests/test_scheduling_api.py) |
+| Job 与控制台状态不一致 | 用替代 Kubernetes API 响应验证 Job 请求、跨副本重试、资源统计与取消状态。真实 GPU 分配可按单卡部署步骤核对。[集群接口用例](../tests/test_kubernetes.py) · [单卡验收](kubernetes.md) |
