@@ -5,14 +5,22 @@ def test_frontend_page_and_static_assets_served(client):
     html = index.text
     for expected in (
         'href="/static/styles.css"',
+        'src="/static/scheduler-model.js"',
         'src="/static/app.js"',
         'id="submit-task"',
         "novalidate",
         'name="name"',
         'name="gpu_count"',
         'id="nodes"',
+        'id="cluster-ring"',
+        'id="cluster-timeline"',
+        'id="queue-list"',
         'id="tasks"',
+        'id="filter-node"',
+        'id="filter-gpu"',
+        'id="task-sort"',
         'id="auto-poll"',
+        'id="poll-interval"',
         'id="feedback"',
         'id="read-error"',
         'id="task-detail-dialog"',
@@ -24,6 +32,12 @@ def test_frontend_page_and_static_assets_served(client):
     assert css.status_code == 200
     assert "text/css" in css.headers["content-type"]
     assert ".gpu-slots" in css.text
+
+    model_js = client.get("/static/scheduler-model.js")
+    assert model_js.status_code == 200
+    assert "javascript" in model_js.headers["content-type"]
+    for expected in ("simulateSchedule", "explainQueued", "filterAndSortTasks"):
+        assert expected in model_js.text
 
     js = client.get("/static/app.js")
     assert js.status_code == 200

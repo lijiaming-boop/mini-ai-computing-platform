@@ -1,6 +1,30 @@
-const POLL_INTERVAL_MS = 2000;
-const MAX_EVENT_LOG = 40;
+"use strict";
+
+/* ==========================================================================
+ * GPU 调度控制台前端
+ * - 数据源：GET /api/overview（任务 + 节点快照），GET /api/tasks/{id}
+ * - 排队原因 / 预估等待：由 scheduler-model.js 在浏览器端按 Best Fit 推演
+ * - 实时刷新：可调间隔轮询 + 失败指数退避 + 请求超时 + 页面隐藏暂停
+ *             + 快照指纹去重渲染 + 每秒本地计时 + 跨标签页广播
+ * ========================================================================== */
+
+const M = window.SchedModel;
+
+const DEFAULT_POLL_MS = 2000;
+const POLL_OPTIONS = [1000, 2000, 5000, 10000];
+const RUNTIME_OPTIONS = [60000, 120000, 300000, 600000, 1800000, 3600000];
+const MAX_BACKOFF_MS = 30000;
+const REQUEST_TIMEOUT_MS = 8000;
+const MAX_EVENT_LOG = 60;
+const MAX_HISTORY_POINTS = 240;
+const TIMELINE_REFRESH_TICKS = 5;
+const VIRTUAL_TASK_ID = Number.MAX_SAFE_INTEGER;
 const QUEUED_REASON = "已排队，暂无单个节点有足够的空闲 GPU。";
+const BASE_TITLE = "GPU 任务调度控制台 · Mini AI Computing Platform";
+const PREFS_KEY = "gpu-console:prefs:v2";
+const HISTORY_KEY = "gpu-console:util-history:v1";
+const LAYOUT_KEY = "gpu-console:slot-layout:v1";
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 const SLOT_PALETTE = [
   { bg: "#ecfdf5", border: "#6ee7b7", fg: "#065f46" },
@@ -8,6 +32,8 @@ const SLOT_PALETTE = [
   { bg: "#f5f3ff", border: "#c4b5fd", fg: "#5b21b6" },
   { bg: "#ecfeff", border: "#67e8f9", fg: "#155e75" },
   { bg: "#fdf2f8", border: "#f9a8d4", fg: "#9d174d" },
+  { bg: "#eef2ff", border: "#a5b4fc", fg: "#3730a3" },
+  { bg: "#f7fee7", border: "#bef264", fg: "#3f6212" },
 ];
 
 const STATUS_LABELS = {
@@ -17,77 +43,212 @@ const STATUS_LABELS = {
   CANCELED: "已取消",
 };
 
-const els = {
-  connectionBadge: document.querySelector("#connection-badge"),
-  connectionText: document.querySelector("#connection-text"),
-  lastSync: document.querySelector("#last-sync"),
-  autoPoll: document.querySelector("#auto-poll"),
-  refreshBtn: document.querySelector("#refresh"),
-  retryRefreshBtn: document.querySelector("#retry-refresh"),
-
-  readError: document.querySelector("#read-error"),
-  readErrorTitle: document.querySelector("#read-error-title"),
-  readErrorDetail: document.querySelector("#read-error-detail"),
-  stalePill: document.querySelector("#stale-pill"),
-
-  kpiClusterGpu: document.querySelector("#kpi-cluster-gpu"),
-  kpiClusterMeta: document.querySelector("#kpi-cluster-meta"),
-  kpiSingleNodeCard: document.querySelector("#kpi-single-node-card"),
-  kpiMaxSingle: document.querySelector("#kpi-max-single"),
-  kpiMaxSingleMeta: document.querySelector("#kpi-max-single-meta"),
-  kpiActiveTasks: document.querySelector("#kpi-active-tasks"),
-  kpiActiveMeta: document.querySelector("#kpi-active-meta"),
-  kpiTerminalTasks: document.querySelector("#kpi-terminal-tasks"),
-  kpiTerminalMeta: document.querySelector("#kpi-terminal-meta"),
-
-  nodesContainer: document.querySelector("#nodes"),
-
-  submitForm: document.querySelector("#submit-task"),
-  nameInput: document.querySelector("#task-name"),
-  gpuInput: document.querySelector("#task-gpu-count"),
-  fieldName: document.querySelector("#field-name"),
-  fieldGpu: document.querySelector("#field-gpu_count"),
-  errorName: document.querySelector("#error-name"),
-  errorGpu: document.querySelector("#error-gpu_count"),
-  quickPills: Array.from(document.querySelectorAll(".pill-btn")),
-  submitPreview: document.querySelector("#submit-preview"),
-  submitBtn: document.querySelector("#submit-btn"),
-  resetBtn: document.querySelector("#reset-btn"),
-  feedback: document.querySelector("#feedback"),
-
-  statusFilters: document.querySelector("#status-filters"),
-  taskSearch: document.querySelector("#task-search"),
-  taskSort: document.querySelector("#task-sort"),
-  queueNotice: document.querySelector("#queue-notice"),
-  tasksBody: document.querySelector("#tasks"),
-
-  eventLog: document.querySelector("#event-log"),
-  clearEventsBtn: document.querySelector("#clear-events"),
-
-  detailDialog: document.querySelector("#task-detail-dialog"),
-  detailTitle: document.querySelector("#detail-dialog-title"),
-  detailBody: document.querySelector("#detail-body"),
-  detailFeedback: document.querySelector("#detail-feedback"),
-  detailPrimaryActions: document.querySelector("#detail-primary-actions"),
-  detailDebugActions: document.querySelector("#detail-debug-actions"),
-  closeDetailBtn: document.querySelector("#close-detail"),
-  refreshDetailBtn: document.querySelector("#refresh-detail"),
+const SORT_LABELS = {
+  id: "ID",
+  name: "名称",
+  gpu: "GPU 数量",
+  status: "状态",
+  created: "提交时间",
+  waited: "等待时长",
+  runtime: "运行时长",
+  eta: "预计等待",
 };
 
+const DEFAULT_SORT_DIR = {
+  id: "asc",
+  name: "asc",
+  gpu: "desc",
+  status: "asc",
+  created: "desc",
+  waited: "desc",
+  runtime: "desc",
+  eta: "asc",
+};
+
+/* -------------------- Persistence -------------------- */
+function safeStorage(name) {
+  try {
+    const storage = window[name];
+    const probe = "__probe__";
+    storage.setItem(probe, probe);
+    storage.removeItem(probe);
+    return storage;
+  } catch {
+    return null;
+  }
+}
+
+const localStore = safeStorage("localStorage");
+const sessionStore = safeStorage("sessionStorage");
+
+function loadJSON(storage, key, fallback) {
+  if (!storage) return fallback;
+  try {
+    const raw = storage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJSON(storage, key, value) {
+  if (!storage) return;
+  try {
+    storage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* quota or privacy mode: ignore */
+  }
+}
+
+function loadPrefs() {
+  const defaults = {
+    pollMs: DEFAULT_POLL_MS,
+    defaultRuntimeMs: 300000,
+    status: "ALL",
+    node: "ALL",
+    gpu: [],
+    sortKey: "id",
+    sortDir: "asc",
+    clusterView: "topology",
+  };
+  const saved = loadJSON(localStore, PREFS_KEY, {});
+  const prefs = { ...defaults, ...saved };
+  if (!POLL_OPTIONS.includes(prefs.pollMs)) prefs.pollMs = defaults.pollMs;
+  if (!RUNTIME_OPTIONS.includes(prefs.defaultRuntimeMs)) prefs.defaultRuntimeMs = defaults.defaultRuntimeMs;
+  if (!["ALL", ...Object.keys(STATUS_LABELS)].includes(prefs.status)) prefs.status = "ALL";
+  if (typeof prefs.node !== "string") prefs.node = "ALL";
+  prefs.gpu = Array.isArray(prefs.gpu) ? prefs.gpu.map(Number).filter((g) => g >= 1 && g <= 4) : [];
+  if (!SORT_LABELS[prefs.sortKey]) prefs.sortKey = "id";
+  if (prefs.sortDir !== "asc" && prefs.sortDir !== "desc") prefs.sortDir = "asc";
+  if (prefs.clusterView !== "timeline") prefs.clusterView = "topology";
+  return prefs;
+}
+
+const prefs = loadPrefs();
+
+function savePrefs() {
+  saveJSON(localStore, PREFS_KEY, prefs);
+}
+
+/* -------------------- DOM References -------------------- */
+const $ = (selector) => document.querySelector(selector);
+
+const els = {
+  connectionBadge: $("#connection-badge"),
+  connectionText: $("#connection-text"),
+  lastSync: $("#last-sync"),
+  autoPoll: $("#auto-poll"),
+  pollInterval: $("#poll-interval"),
+  pollProgressFill: $("#poll-progress-fill"),
+  pollCountdown: $("#poll-countdown"),
+  refreshBtn: $("#refresh"),
+  retryRefreshBtn: $("#retry-refresh"),
+
+  readError: $("#read-error"),
+  readErrorTitle: $("#read-error-title"),
+  readErrorDetail: $("#read-error-detail"),
+  stalePill: $("#stale-pill"),
+
+  kpiClusterGpu: $("#kpi-cluster-gpu"),
+  kpiClusterMeta: $("#kpi-cluster-meta"),
+  kpiSingleNodeCard: $("#kpi-single-node-card"),
+  kpiMaxSingle: $("#kpi-max-single"),
+  kpiMaxSingleMeta: $("#kpi-max-single-meta"),
+  kpiQueueCard: $("#kpi-queue-card"),
+  kpiActiveTasks: $("#kpi-active-tasks"),
+  kpiActiveMeta: $("#kpi-active-meta"),
+  kpiTerminalTasks: $("#kpi-terminal-tasks"),
+  kpiTerminalMeta: $("#kpi-terminal-meta"),
+
+  clusterViewSwitch: $("#cluster-view-switch"),
+  clusterRing: $("#cluster-ring"),
+  clusterLegend: $("#cluster-legend"),
+  utilSparkline: $("#util-sparkline"),
+  sparklineRange: $("#sparkline-range"),
+  nodesContainer: $("#nodes"),
+  timeline: $("#cluster-timeline"),
+
+  defaultRuntime: $("#default-runtime"),
+  estimateBasis: $("#estimate-basis"),
+  queueList: $("#queue-list"),
+
+  submitForm: $("#submit-task"),
+  nameInput: $("#task-name"),
+  gpuInput: $("#task-gpu-count"),
+  fieldName: $("#field-name"),
+  fieldGpu: $("#field-gpu_count"),
+  errorName: $("#error-name"),
+  errorGpu: $("#error-gpu_count"),
+  quickPills: Array.from(document.querySelectorAll(".pill-btn")),
+  submitPreview: $("#submit-preview"),
+  submitBtn: $("#submit-btn"),
+  resetBtn: $("#reset-btn"),
+  feedback: $("#feedback"),
+
+  statusFilters: $("#status-filters"),
+  taskSearch: $("#task-search"),
+  taskSort: $("#task-sort"),
+  filterNode: $("#filter-node"),
+  filterGpu: $("#filter-gpu"),
+  resetFilters: $("#reset-filters"),
+  taskCount: $("#task-count"),
+  tasksHead: $("#tasks-head"),
+  queueNotice: $("#queue-notice"),
+  tasksBody: $("#tasks"),
+
+  eventLog: $("#event-log"),
+  clearEventsBtn: $("#clear-events"),
+
+  detailDialog: $("#task-detail-dialog"),
+  detailTitle: $("#detail-dialog-title"),
+  detailLiveTag: $("#detail-live-tag"),
+  detailBody: $("#detail-body"),
+  detailFeedback: $("#detail-feedback"),
+  detailPrimaryActions: $("#detail-primary-actions"),
+  detailDebugActions: $("#detail-debug-actions"),
+  closeDetailBtn: $("#close-detail"),
+  refreshDetailBtn: $("#refresh-detail"),
+  detailPrev: $("#detail-prev"),
+  detailNext: $("#detail-next"),
+};
+
+/* -------------------- State -------------------- */
 const state = {
   overview: null,
-  statusFilter: "ALL",
+  signature: "",
+  taskMap: new Map(),
+  explanations: new Map(),
+  runtime: null,
+  sim: null,
+  modelNow: null,
+  slotLayout: loadJSON(sessionStore, LAYOUT_KEY, null),
+  changedSlots: new Set(),
+
   searchQuery: "",
-  sortOrder: "id-asc",
+  visibleTaskIds: [],
+  nodeOptionsKey: "",
+
   latestRefresh: 0,
   pollTimer: null,
+  nextPollAt: null,
+  failures: 0,
   connected: null,
   lastSyncAt: null,
+  clockSkewMs: 0,
+  tickCount: 0,
+  channel: null,
+
   submitting: false,
   pendingTaskIds: new Set(),
   highlightedTaskIds: new Set(),
   events: [],
+  taskHistory: new Map(),
+  utilHistory: loadJSON(sessionStore, HISTORY_KEY, []),
+  hoverTaskId: null,
+
   activeDetailTaskId: null,
+  detailSyncing: false,
+  bootHashHandled: false,
 };
 
 class ApiError extends Error {
@@ -100,12 +261,38 @@ class ApiError extends Error {
   }
 }
 
+/* -------------------- Helpers -------------------- */
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
 }
+
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    node.setAttribute(key, String(value));
+  }
+  return node;
+}
+
+function nowMs() {
+  return Date.now() + state.clockSkewMs;
+}
+
+function paletteFor(taskId) {
+  return SLOT_PALETTE[taskId % SLOT_PALETTE.length];
+}
+
+function applyPalette(node, taskId) {
+  const palette = paletteFor(taskId);
+  node.style.setProperty("--slot-bg", palette.bg);
+  node.style.setProperty("--slot-border", palette.border);
+  node.style.setProperty("--slot-fg", palette.fg);
+}
+
+const fmt = (ms) => M.formatDuration(ms);
 
 function formatClock(date = new Date()) {
   return date.toLocaleTimeString("zh-CN", {
@@ -116,16 +303,16 @@ function formatClock(date = new Date()) {
   });
 }
 
+function formatClockMs(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
+  return formatClock(new Date(ms - state.clockSkewMs));
+}
+
 function formatTimestamp(isoString) {
   if (!isoString) return "—";
   const parsed = new Date(isoString);
   if (Number.isNaN(parsed.getTime())) return isoString;
-  return parsed.toLocaleTimeString("zh-CN", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return formatClock(parsed);
 }
 
 function formatFullDateTime(isoString) {
@@ -135,6 +322,46 @@ function formatFullDateTime(isoString) {
   return `${parsed.toLocaleString("zh-CN", { hour12: false })} (${isoString})`;
 }
 
+function formatSlots(slots) {
+  if (!slots || !slots.length) return "";
+  const sorted = slots.slice().sort((a, b) => a - b);
+  const contiguous = sorted.every((v, i) => i === 0 || v === sorted[i - 1] + 1);
+  if (sorted.length === 1) return `GPU ${sorted[0]}`;
+  return contiguous ? `GPU ${sorted[0]}–${sorted.at(-1)}` : `GPU ${sorted.join(", ")}`;
+}
+
+function taskLabel(task) {
+  return task ? `#${task.id}「${task.name}」` : "";
+}
+
+function gpuBadge(count) {
+  const badge = el("span", "gpu-badge");
+  const pips = el("span", "gpu-pips");
+  pips.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < count; i += 1) pips.append(el("span", "gpu-pip"));
+  badge.append(el("span", "", `${count} 卡`), pips);
+  return badge;
+}
+
+function statusPill(status) {
+  return el("span", `status-pill status-${status}`, `${status} · ${STATUS_LABELS[status] || status}`);
+}
+
+function describeEstimateSource(estimate) {
+  if (!estimate) return "";
+  if (estimate.source === "gpu") return `${estimate.samples} 个同规格已完成任务的中位数`;
+  if (estimate.source === "overall") return `参考全部 ${estimate.samples} 个已完成任务的中位数`;
+  return "暂无已完成任务，按默认假设时长";
+}
+
+function confidenceLevel() {
+  const samples = state.runtime?.overall?.samples ?? 0;
+  if (samples >= 5) return { level: "high", text: `置信度较高 · ${samples} 个样本` };
+  if (samples >= 1) return { level: "mid", text: `置信度一般 · ${samples} 个样本` };
+  return { level: "low", text: "置信度低 · 默认假设" };
+}
+
+/* -------------------- API -------------------- */
 function describeValidationError(error, submittedRawGpu) {
   const loc = Array.isArray(error.loc) ? error.loc : [];
   const field = loc.at(-1);
@@ -155,7 +382,10 @@ async function apiRequest(path, options = {}, context = {}) {
   let response;
   try {
     response = await fetch(path, options);
-  } catch {
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new ApiError(`请求超时（${REQUEST_TIMEOUT_MS / 1000} 秒内未响应），将自动退避重试。`, { status: 0 });
+    }
     const isCreate = context.isCreate === true;
     const msg = isCreate
       ? "无法连接后端服务，请检查服务进程。因提交请求无去重键，恢复连接后请先刷新任务列表确认是否已创建，再决定是否重试。"
@@ -169,7 +399,7 @@ async function apiRequest(path, options = {}, context = {}) {
     : {};
 
   if (response.ok) {
-    return { status: response.status, data: body };
+    return { status: response.status, data: body, headers: response.headers };
   }
 
   const fieldErrors = {};
@@ -213,14 +443,9 @@ async function apiRequest(path, options = {}, context = {}) {
   });
 }
 
-/* -------------------- Event Log -------------------- */
+/* -------------------- Event Log & Task History -------------------- */
 function pushEvent(kind, badge, message) {
-  state.events.unshift({
-    time: formatClock(),
-    kind,
-    badge,
-    message,
-  });
+  state.events.unshift({ time: formatClock(), kind, badge, message });
   if (state.events.length > MAX_EVENT_LOG) {
     state.events.length = MAX_EVENT_LOG;
   }
@@ -244,29 +469,77 @@ function renderEventLog() {
   els.eventLog.replaceChildren(...items);
 }
 
-/* -------------------- Connection & Alert UI -------------------- */
+function recordTaskHistory(taskId, status, text) {
+  if (!state.taskHistory.has(taskId)) state.taskHistory.set(taskId, []);
+  const list = state.taskHistory.get(taskId);
+  list.push({ time: formatClock(), status, text });
+  if (list.length > 20) list.shift();
+}
+
+/* -------------------- Connection, Countdown & Alerts -------------------- */
 function updateConnectionBadge() {
   const badge = els.connectionBadge;
   badge.classList.remove("is-online", "is-offline", "is-paused", "is-connecting");
 
   if (state.connected === false) {
     badge.classList.add("is-offline");
-    els.connectionText.textContent = "服务连接异常";
+    els.connectionText.textContent = state.failures > 1 ? `服务连接异常 · 已失败 ${state.failures} 次` : "服务连接异常";
   } else if (state.connected === true) {
-    if (els.autoPoll.checked) {
+    if (els.autoPoll.checked && !document.hidden) {
       badge.classList.add("is-online");
-      els.connectionText.textContent = "已连接 · 实时同步";
+      els.connectionText.textContent = `已连接 · 每 ${prefs.pollMs / 1000} 秒同步`;
     } else {
       badge.classList.add("is-paused");
-      els.connectionText.textContent = "已连接 · 轮询已暂停";
+      els.connectionText.textContent = document.hidden ? "已连接 · 页面隐藏暂停" : "已连接 · 实时刷新已暂停";
     }
   } else {
     badge.classList.add("is-connecting");
     els.connectionText.textContent = "正在连接服务…";
   }
 
-  els.lastSync.textContent = state.lastSyncAt ? `同步于 ${formatClock(state.lastSyncAt)}` : "";
+  updateSyncAgo();
   els.stalePill.hidden = !(state.connected === false && state.overview !== null);
+}
+
+function updateSyncAgo() {
+  if (!state.lastSyncAt) {
+    els.lastSync.textContent = "";
+    return;
+  }
+  const ago = Math.max(0, Date.now() - state.lastSyncAt.getTime());
+  els.lastSync.textContent =
+    ago < 3000 ? `同步于 ${formatClock(state.lastSyncAt)}` : `${fmt(ago)}前同步`;
+  els.lastSync.title = `最近一次成功同步：${formatClock(state.lastSyncAt)}`;
+}
+
+function startPollProgress(delay) {
+  const fill = els.pollProgressFill;
+  fill.classList.toggle("is-backoff", state.failures > 0);
+  fill.style.transition = "none";
+  fill.style.width = "0%";
+  void fill.offsetWidth; // restart transition
+  fill.style.transition = `width ${delay}ms linear`;
+  fill.style.width = "100%";
+}
+
+function stopPollProgress() {
+  const fill = els.pollProgressFill;
+  fill.style.transition = "none";
+  fill.style.width = "0%";
+}
+
+function updatePollCountdown() {
+  let text = "";
+  if (!els.autoPoll.checked) {
+    text = "已暂停";
+  } else if (document.hidden) {
+    text = "页面隐藏，已暂停";
+  } else if (state.nextPollAt !== null) {
+    const seconds = Math.max(0, Math.ceil((state.nextPollAt - Date.now()) / 1000));
+    text = state.failures > 0 ? `${seconds} 秒后第 ${state.failures} 次重试` : `${seconds} 秒后刷新`;
+  }
+  els.pollCountdown.textContent = text;
+  els.pollCountdown.classList.toggle("is-backoff", state.failures > 0);
 }
 
 function showReadError(title, detail) {
@@ -277,6 +550,108 @@ function showReadError(title, detail) {
 
 function clearReadError() {
   els.readError.hidden = true;
+}
+
+function updateDocumentTitle() {
+  if (state.connected === false) {
+    document.title = `⚠ 连接异常 · ${BASE_TITLE}`;
+    return;
+  }
+  const tasks = state.overview?.tasks || [];
+  const queued = tasks.filter((t) => t.status === "QUEUED").length;
+  const running = tasks.filter((t) => t.status === "RUNNING").length;
+  document.title = running || queued ? `(${running} 运行 · ${queued} 排队) ${BASE_TITLE}` : BASE_TITLE;
+}
+
+/* -------------------- Model & Live Fields -------------------- */
+function computeModel() {
+  const overview = state.overview;
+  if (!overview) return;
+  const now = nowMs();
+  state.runtime = M.buildRuntimeModel(overview.tasks, prefs.defaultRuntimeMs);
+  state.sim = M.simulateSchedule({
+    tasks: overview.tasks,
+    nodes: overview.nodes,
+    now,
+    runtime: state.runtime,
+    slotLayout: state.slotLayout,
+  });
+  state.modelNow = now;
+}
+
+function live(kind, taskId, className = "") {
+  const span = el("span", `live ${className}`.trim());
+  span.dataset.live = kind;
+  if (taskId !== undefined && taskId !== null) span.dataset.liveId = String(taskId);
+  span.textContent = liveText(kind, taskId);
+  return span;
+}
+
+function liveProgress(taskId, className = "mini-progress") {
+  const track = el("span", className);
+  const fill = el("span", "mini-progress-fill");
+  fill.dataset.live = "progress";
+  fill.dataset.liveId = String(taskId);
+  track.append(fill);
+  applyProgress(fill, taskId);
+  return track;
+}
+
+function applyProgress(fill, taskId) {
+  const info = state.sim?.running.get(taskId);
+  fill.style.width = `${Math.round((info?.progress ?? 0) * 100)}%`;
+  fill.classList.toggle("is-overdue", Boolean(info?.overdue));
+}
+
+function liveText(kind, id) {
+  const now = state.modelNow ?? nowMs();
+  const task = id !== undefined ? state.taskMap.get(id) : undefined;
+  const sim = state.sim;
+  switch (kind) {
+    case "waited":
+      return task ? fmt(M.waitedMs(task, now)) : "—";
+    case "runtime":
+      return task ? fmt(M.runtimeMs(task, now)) : "—";
+    case "eta-wait": {
+      const q = sim?.queued.get(id);
+      if (!q) return "—";
+      if (q.impossible || q.estWait === null) return "无法估算";
+      return q.estWait < 1000 ? "即将开始" : `约 ${fmt(q.estWait)}`;
+    }
+    case "eta-start": {
+      const q = sim?.queued.get(id);
+      return q && q.estStart !== null ? formatClockMs(q.estStart) : "—";
+    }
+    case "remaining": {
+      const r = sim?.running.get(id);
+      if (!r) return "—";
+      return r.overdue ? `已超出预估，暂按约 ${fmt(r.remaining)}` : `约 ${fmt(r.remaining)}`;
+    }
+    case "remaining-short": {
+      const r = sim?.running.get(id);
+      if (!r) return "";
+      return r.overdue ? "超出预估" : `剩 ${fmt(r.remaining)}`;
+    }
+    case "est-end": {
+      const r = sim?.running.get(id);
+      return r ? formatClockMs(r.estEnd) : "—";
+    }
+    default:
+      return "";
+  }
+}
+
+function updateLiveFields(root = document) {
+  for (const node of root.querySelectorAll("[data-live]")) {
+    const kind = node.dataset.live;
+    const id = node.dataset.liveId !== undefined ? Number(node.dataset.liveId) : undefined;
+    if (kind === "progress") {
+      applyProgress(node, id);
+      continue;
+    }
+    const text = liveText(kind, id);
+    if (node.textContent !== text) node.textContent = text;
+  }
 }
 
 /* -------------------- Form Feedback & Validation -------------------- */
@@ -345,22 +720,6 @@ function syncQuickPills() {
   }
 }
 
-function bestFitPreviewNode(nodes, gpuCount) {
-  let best = null;
-  for (const node of nodes) {
-    if (node.free < gpuCount) continue;
-    const leftover = node.free - gpuCount;
-    if (
-      best === null ||
-      leftover < best.leftover ||
-      (leftover === best.leftover && node.node_id < best.node.node_id)
-    ) {
-      best = { node, leftover };
-    }
-  }
-  return best;
-}
-
 function renderSubmitPreview() {
   const box = els.submitPreview;
   const raw = els.gpuInput.value.trim();
@@ -390,24 +749,43 @@ function renderSubmitPreview() {
     return;
   }
 
-  const nodes = state.overview.nodes;
+  const { nodes, tasks } = state.overview;
   const totalFree = nodes.reduce((sum, n) => sum + n.free, 0);
   const maxSingleFree = nodes.reduce((max, n) => Math.max(max, n.free), 0);
-  const fit = bestFitPreviewNode(nodes, count);
+  const fit = M.bestFitNode(Object.fromEntries(nodes.map((n) => [n.node_id, n.free])), count);
 
   if (fit) {
     box.classList.add("is-ready");
-    box.textContent = `资源充足 · 预计按 Best Fit 立即分配至 ${fit.node.node_id} 运行（分配后该节点剩余 ${fit.leftover} 卡）。`;
-  } else if (totalFree >= count) {
-    box.classList.add("is-queued");
-    box.textContent = `单节点资源不足（碎片化）· 集群共空闲 ${totalFree} 卡，但最大单节点仅剩 ${maxSingleFree} 卡，无法单节点承接 ${count} 卡；提交后将创建并进入 QUEUED 排队。`;
-  } else {
-    box.classList.add("is-queued");
-    box.textContent = `资源不足将排队 · 当前最大单节点空闲 ${maxSingleFree} 卡（集群总空闲 ${totalFree} 卡）；提交后将创建并进入 QUEUED，待资源释放自动补位。`;
+    box.textContent = `资源充足 · 预计按 Best Fit 立即分配至 ${fit.node} 运行（分配后该节点剩余 ${fit.left} 卡）。`;
+    return;
   }
+
+  // Predict where a brand-new task would land by appending it to the queue.
+  const sim = M.simulateSchedule({
+    tasks,
+    nodes,
+    now: nowMs(),
+    runtime: state.runtime || M.buildRuntimeModel(tasks, prefs.defaultRuntimeMs),
+    slotLayout: state.slotLayout,
+    extraTasks: [{ id: VIRTUAL_TASK_ID, name: "新任务", gpu_count: count, status: "QUEUED" }],
+  });
+  const q = sim.queued.get(VIRTUAL_TASK_ID);
+  const queuedCount = tasks.filter((t) => t.status === "QUEUED").length;
+  const eta =
+    q && q.estWait !== null
+      ? ` 预计排在第 ${q.rank} 位，等待约 ${fmt(q.estWait)}（≈ ${formatClockMs(q.estStart)} 在 ${q.node} 启动，${confidenceLevel().text}）。`
+      : queuedCount
+      ? ` 将排在 ${queuedCount} 个任务之后。`
+      : "";
+
+  box.classList.add("is-queued");
+  box.textContent =
+    totalFree >= count
+      ? `单节点资源不足（碎片化）· 集群共空闲 ${totalFree} 卡，但最大单节点仅剩 ${maxSingleFree} 卡，无法单节点承接 ${count} 卡；提交后将进入 QUEUED。${eta}`
+      : `资源不足将排队 · 当前最大单节点空闲 ${maxSingleFree} 卡（集群总空闲 ${totalFree} 卡）；提交后将进入 QUEUED，待资源释放自动补位。${eta}`;
 }
 
-/* -------------------- Cluster KPI & Node Rendering -------------------- */
+/* -------------------- KPI Cards -------------------- */
 function renderKpis(overview) {
   const { nodes, tasks } = overview;
   const totalCap = nodes.reduce((s, n) => s + n.capacity, 0);
@@ -431,53 +809,213 @@ function renderKpis(overview) {
     els.kpiMaxSingleMeta.textContent = `单节点可直接承接 ≤ ${maxSingleFree} 卡任务`;
   }
 
-  const running = tasks.filter((t) => t.status === "RUNNING");
-  const queued = tasks.filter((t) => t.status === "QUEUED");
-  const completed = tasks.filter((t) => t.status === "COMPLETED");
-  const canceled = tasks.filter((t) => t.status === "CANCELED");
+  const counts = { RUNNING: 0, QUEUED: 0, COMPLETED: 0, CANCELED: 0 };
+  for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
 
-  els.kpiActiveTasks.textContent = `${running.length} 运行 · ${queued.length} 排队`;
-  if (queued.length > 0) {
-    const head = queued[0];
-    els.kpiActiveMeta.textContent = `队首任务 #${head.id}「${head.name}」需 ${head.gpu_count} 卡`;
+  els.kpiActiveTasks.textContent = `${counts.RUNNING} 运行 · ${counts.QUEUED} 排队`;
+  els.kpiQueueCard.classList.toggle("has-queue", counts.QUEUED > 0);
+  const head = tasks.filter((t) => t.status === "QUEUED").sort((a, b) => a.id - b.id)[0];
+  if (head) {
+    els.kpiActiveMeta.replaceChildren(
+      document.createTextNode(`队首 #${head.id}「${head.name}」需 ${head.gpu_count} 卡 · 预计等待 `),
+      live("eta-wait", head.id, "kpi-live")
+    );
   } else {
     els.kpiActiveMeta.textContent = "等待队列为空";
   }
 
-  els.kpiTerminalTasks.textContent = `${completed.length} 完成 · ${canceled.length} 取消`;
-  els.kpiTerminalMeta.textContent = `共记录 ${tasks.length} 个任务`;
+  els.kpiTerminalTasks.textContent = `${counts.COMPLETED} 完成 · ${counts.CANCELED} 取消`;
+  const median = state.runtime?.overall;
+  els.kpiTerminalMeta.textContent = median
+    ? `共 ${tasks.length} 个任务 · 运行时长中位数 ${fmt(median.ms)}`
+    : `共记录 ${tasks.length} 个任务`;
 }
 
-function buildNodeCard(node, runningTasksOnNode) {
+/* -------------------- Cluster Visualization -------------------- */
+function renderCluster(overview) {
+  renderUtilRing(overview);
+  renderClusterLegend(overview);
+  renderSparkline();
+  renderNodes(overview);
+  applyClusterView();
+}
+
+function renderUtilRing(overview) {
+  const { nodes } = overview;
+  const cap = nodes.reduce((s, n) => s + n.capacity, 0);
+  const used = nodes.reduce((s, n) => s + n.used, 0);
+  const pct = cap ? used / cap : 0;
+  const size = 132;
+  const r = 52;
+  const c = 2 * Math.PI * r;
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${size} ${size}`, width: size, height: size, role: "img" });
+  svg.setAttribute("aria-label", `集群 GPU 利用率 ${Math.round(pct * 100)}%`);
+  svg.append(
+    svgEl("circle", { cx: size / 2, cy: size / 2, r, class: "ring-track" }),
+  );
+
+  // One arc per node so the ring also shows where the load sits.
+  let offset = 0;
+  nodes.forEach((node, idx) => {
+    if (!node.used) return;
+    const len = (node.used / cap) * c;
+    svg.append(
+      svgEl("circle", {
+        cx: size / 2,
+        cy: size / 2,
+        r,
+        class: `ring-arc ring-arc-${idx % 3}`,
+        "stroke-dasharray": `${Math.max(len - 2, 0.5)} ${c}`,
+        "stroke-dashoffset": -offset,
+        transform: `rotate(-90 ${size / 2} ${size / 2})`,
+      })
+    );
+    offset += len;
+  });
+
+  const center = svgEl("text", { x: size / 2, y: size / 2 - 2, class: "ring-value", "text-anchor": "middle" });
+  center.textContent = `${Math.round(pct * 100)}%`;
+  const sub = svgEl("text", { x: size / 2, y: size / 2 + 18, class: "ring-sub", "text-anchor": "middle" });
+  sub.textContent = `${used}/${cap} 卡在用`;
+  svg.append(center, sub);
+  els.clusterRing.replaceChildren(svg);
+}
+
+function renderClusterLegend(overview) {
+  const { nodes, tasks } = overview;
+  const cap = nodes.reduce((s, n) => s + n.capacity, 0);
+  const used = nodes.reduce((s, n) => s + n.used, 0);
+  const free = cap - used;
+  const maxFree = nodes.reduce((m, n) => Math.max(m, n.free), 0);
+  const running = tasks.filter((t) => t.status === "RUNNING");
+  const queued = tasks.filter((t) => t.status === "QUEUED");
+  const demand = queued.reduce((s, t) => s + t.gpu_count, 0);
+  const pressure = cap ? Math.round(((used + demand) / cap) * 100) : 0;
+
+  const item = (swatch, label, value, note, extraClass = "") => {
+    const li = el("li", `legend-item ${extraClass}`.trim());
+    li.append(
+      el("i", `legend-swatch ${swatch}`),
+      el("span", "legend-label", label),
+      el("strong", "legend-value", value)
+    );
+    if (note) li.append(el("span", "legend-note", note));
+    return li;
+  };
+
+  const nodeLines = nodes.map((n, idx) =>
+    item(`swatch-node-${idx % 3}`, n.node_id, `${n.used}/${n.capacity}`, n.free ? `空闲 ${n.free} 卡` : "已满载")
+  );
+
+  els.clusterLegend.replaceChildren(
+    ...nodeLines,
+    item("swatch-free", "空闲", `${free} 卡`, `最大单节点 ${maxFree} 卡`),
+    item("swatch-queue", "排队需求", `${demand} 卡`, `${queued.length} 个任务等待`, queued.length ? "is-warn" : ""),
+    item(
+      "swatch-pressure",
+      "需求压力",
+      `${pressure}%`,
+      pressure > 100 ? "需求已超过集群总容量" : `${running.length} 个任务运行中`,
+      pressure > 100 ? "is-warn" : ""
+    )
+  );
+}
+
+function recordUtilHistory(overview) {
+  const cap = overview.nodes.reduce((s, n) => s + n.capacity, 0);
+  const used = overview.nodes.reduce((s, n) => s + n.used, 0);
+  const queued = overview.tasks.filter((t) => t.status === "QUEUED").length;
+  const point = { t: Date.now(), util: cap ? used / cap : 0, queued };
+  const last = state.utilHistory.at(-1);
+  if (last && point.t - last.t < 800) {
+    state.utilHistory[state.utilHistory.length - 1] = point;
+  } else {
+    state.utilHistory.push(point);
+  }
+  if (state.utilHistory.length > MAX_HISTORY_POINTS) {
+    state.utilHistory.splice(0, state.utilHistory.length - MAX_HISTORY_POINTS);
+  }
+  saveJSON(sessionStore, HISTORY_KEY, state.utilHistory);
+}
+
+function renderSparkline() {
+  const data = state.utilHistory;
+  const w = 240;
+  const h = 64;
+  if (data.length < 2) {
+    els.utilSparkline.replaceChildren(el("div", "sparkline-empty", "正在采集趋势数据…"));
+    els.sparklineRange.textContent = "";
+    return;
+  }
+  const t0 = data[0].t;
+  const t1 = data.at(-1).t;
+  const span = Math.max(t1 - t0, 1);
+  const maxQ = Math.max(1, ...data.map((d) => d.queued));
+  const x = (t) => ((t - t0) / span) * w;
+  const yU = (u) => h - 4 - u * (h - 8);
+  const yQ = (q) => h - 4 - (q / maxQ) * (h - 8);
+
+  const utilPts = data.map((d) => `${x(d.t).toFixed(1)},${yU(d.util).toFixed(1)}`);
+  let queuePath = `M${x(data[0].t).toFixed(1)},${yQ(data[0].queued).toFixed(1)}`;
+  for (let i = 1; i < data.length; i += 1) {
+    queuePath += ` H${x(data[i].t).toFixed(1)} V${yQ(data[i].queued).toFixed(1)}`;
+  }
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: "none", class: "sparkline-svg" });
+  svg.append(
+    svgEl("line", { x1: 0, x2: w, y1: yU(1), y2: yU(1), class: "spark-grid" }),
+    svgEl("line", { x1: 0, x2: w, y1: yU(0.5), y2: yU(0.5), class: "spark-grid" }),
+    svgEl("polygon", { points: `0,${h} ${utilPts.join(" ")} ${w},${h}`, class: "spark-area" }),
+    svgEl("polyline", { points: utilPts.join(" "), class: "spark-line" }),
+    svgEl("path", { d: queuePath, class: "spark-queue" })
+  );
+  const last = data.at(-1);
+  const title = svgEl("title");
+  title.textContent = `当前利用率 ${Math.round(last.util * 100)}%，排队 ${last.queued} 个（峰值 ${maxQ} 个）`;
+  svg.append(title);
+  els.utilSparkline.replaceChildren(svg);
+  els.sparklineRange.textContent = `近 ${fmt(span)} · 峰值排队 ${maxQ}`;
+}
+
+function nextProjectedBySlot() {
+  const map = new Map();
+  for (const seg of state.sim?.segments || []) {
+    if (seg.kind !== "projected") continue;
+    const key = `${seg.node}:${seg.slot}`;
+    const prev = map.get(key);
+    if (!prev || seg.start < prev.start) map.set(key, seg);
+  }
+  return map;
+}
+
+function buildNodeCard(node, nextBySlot) {
+  const tasks = state.overview.tasks;
+  const runningOnNode = tasks
+    .filter((t) => t.status === "RUNNING" && t.node_id === node.node_id)
+    .sort((a, b) => a.id - b.id);
   const card = el("article", "node-card");
   const pct = node.capacity > 0 ? Math.round((node.used / node.capacity) * 100) : 0;
   const isFull = node.free === 0;
   const isIdle = node.used === 0;
-
   if (isFull) card.classList.add("is-full");
 
   const top = el("div", "node-card-top");
   const nameGroup = el("div", "node-name-group");
-  nameGroup.append(
-    el("h3", "node-id", node.node_id),
-    el("span", "node-capacity-tag", `总量 ${node.capacity} GPU`)
+  nameGroup.append(el("h3", "node-id", node.node_id), el("span", "node-capacity-tag", `总量 ${node.capacity} GPU`));
+  top.append(
+    nameGroup,
+    el(
+      "span",
+      `node-status-pill ${isFull ? "is-full" : isIdle ? "is-idle" : "is-busy"}`,
+      isFull ? "已满载" : isIdle ? "完全空闲" : "运行中"
+    )
   );
-
-  const statusPill = el(
-    "span",
-    `node-status-pill ${isFull ? "is-full" : isIdle ? "is-idle" : "is-busy"}`,
-    isFull ? "已满载" : isIdle ? "完全空闲" : "运行中"
-  );
-  top.append(nameGroup, statusPill);
 
   const metrics = el("div", "node-metrics");
   const freePrimary = el("div", "node-free-primary");
-  freePrimary.append(
-    document.createTextNode(`空闲 ${node.free} `),
-    el("span", "", `/ ${node.capacity} GPU`)
-  );
-  const usageSub = el("div", "node-usage-sub", `已用 ${node.used} · ${pct}%`);
-  metrics.append(freePrimary, usageSub);
+  freePrimary.append(document.createTextNode(`空闲 ${node.free} `), el("span", "", `/ ${node.capacity} GPU`));
+  metrics.append(freePrimary, el("div", "node-usage-sub", `已用 ${node.used} · ${pct}%`));
 
   const track = el("div", "progress-track");
   track.setAttribute("role", "progressbar");
@@ -489,52 +1027,66 @@ function buildNodeCard(node, runningTasksOnNode) {
   fill.style.width = `${pct}%`;
   track.append(fill);
 
-  // Per-GPU slot grid derived strictly from backend node capacity & running tasks
+  // Per-GPU tiles. Slot indices are presentational and sticky across refreshes.
   const slotsGrid = el("div", "gpu-slots");
-  const slotAssignments = [];
-  for (const task of runningTasksOnNode) {
-    for (let i = 0; i < task.gpu_count; i += 1) {
-      slotAssignments.push(task);
-    }
-  }
+  slotsGrid.classList.add(node.capacity > 2 ? "cols-2" : "cols-1");
+  const layout = (state.slotLayout && state.slotLayout[node.node_id]) || [];
 
   for (let idx = 0; idx < node.capacity; idx += 1) {
-    const task = slotAssignments[idx] || null;
+    const key = `${node.node_id}:${idx}`;
+    const taskId = layout[idx] ?? null;
+    const task = taskId !== null ? state.taskMap.get(taskId) : null;
+    const next = nextBySlot.get(key);
+    const nextTask = next ? state.taskMap.get(next.taskId) : null;
+    let slot;
+
     if (task) {
-      const palette = SLOT_PALETTE[task.id % SLOT_PALETTE.length];
-      const slot = el("button", "gpu-slot is-occupied");
+      const info = state.sim?.running.get(task.id);
+      slot = el("button", "gpu-slot is-occupied");
       slot.type = "button";
-      slot.style.setProperty("--slot-bg", palette.bg);
-      slot.style.setProperty("--slot-border", palette.border);
-      slot.style.setProperty("--slot-fg", palette.fg);
-      slot.title = `点击查看任务 #${task.id}「${task.name}」详情`;
-      slot.addEventListener("click", () => openTaskDetail(task.id));
-      slot.append(
-        el("span", "gpu-slot-index", `GPU ${idx}`),
-        el("span", "gpu-slot-label", `#${task.id} ${task.name}`)
-      );
-      slotsGrid.append(slot);
+      slot.dataset.taskId = String(task.id);
+      slot.dataset.openDetail = String(task.id);
+      applyPalette(slot, task.id);
+      if (info?.overdue) slot.classList.add("is-overdue");
+      slot.title = `GPU ${idx} · ${taskLabel(task)} · 点击查看详情`;
+
+      const head = el("span", "gpu-slot-head");
+      head.append(el("span", "gpu-slot-index", `GPU ${idx}`), el("span", "gpu-slot-tag", `#${task.id}`));
+      const meta = el("span", "gpu-slot-meta");
+      meta.append(live("runtime", task.id), el("span", "dot-sep", "·"), live("remaining-short", task.id));
+      slot.append(head, el("span", "gpu-slot-label", task.name), meta, liveProgress(task.id, "slot-progress"));
+      if (nextTask) {
+        slot.append(el("span", "gpu-slot-next", `接续 #${nextTask.id} ${nextTask.name}`));
+      }
     } else {
-      const slot = el("div", "gpu-slot is-free");
-      slot.append(
-        el("span", "gpu-slot-index", `GPU ${idx}`),
-        el("span", "gpu-slot-label", "空闲可用")
-      );
-      slotsGrid.append(slot);
+      slot = el("div", "gpu-slot is-free");
+      const head = el("span", "gpu-slot-head");
+      head.append(el("span", "gpu-slot-index", `GPU ${idx}`));
+      slot.append(head, el("span", "gpu-slot-label", "空闲可用"));
+      if (nextTask) {
+        slot.classList.add("is-reserved");
+        slot.dataset.taskId = String(nextTask.id);
+        slot.dataset.openDetail = String(nextTask.id);
+        applyPalette(slot, nextTask.id);
+        slot.title = `排队任务 ${taskLabel(nextTask)} 预计使用此 GPU，正等待同节点其他 GPU 释放`;
+        const nextLine = el("span", "gpu-slot-next");
+        nextLine.append(document.createTextNode(`预留 #${nextTask.id} · `), live("eta-wait", nextTask.id));
+        slot.append(nextLine);
+      }
     }
+    if (state.changedSlots.has(key)) slot.classList.add("is-changed");
+    slotsGrid.append(slot);
   }
 
   const runningList = el("div", "node-running-list");
-  if (runningTasksOnNode.length) {
+  if (runningOnNode.length) {
     runningList.append(el("span", "", "当前承载："));
-    for (const task of runningTasksOnNode) {
+    for (const task of runningOnNode) {
       const chip = el("button", "task-chip");
       chip.type = "button";
-      chip.append(
-        el("code", "", `#${task.id}`),
-        document.createTextNode(`${task.name} (${task.gpu_count}卡)`)
-      );
-      chip.addEventListener("click", () => openTaskDetail(task.id));
+      chip.dataset.taskId = String(task.id);
+      chip.dataset.openDetail = String(task.id);
+      chip.append(el("code", "", `#${task.id}`), document.createTextNode(`${task.name} (${task.gpu_count}卡)`));
       runningList.append(chip);
     }
   } else {
@@ -546,94 +1098,435 @@ function buildNodeCard(node, runningTasksOnNode) {
 }
 
 function renderNodes(overview) {
-  const { nodes, tasks } = overview;
-  const cards = nodes.map((node) => {
-    const running = tasks.filter(
-      (task) => task.status === "RUNNING" && task.node_id === node.node_id
-    );
-    return buildNodeCard(node, running);
-  });
-  els.nodesContainer.replaceChildren(...cards);
+  const nextBySlot = nextProjectedBySlot();
+  els.nodesContainer.replaceChildren(...overview.nodes.map((node) => buildNodeCard(node, nextBySlot)));
+  state.changedSlots = new Set();
 }
 
-/* -------------------- Task Table Rendering -------------------- */
-function updateFilterCounts(tasks) {
-  const counts = {
-    ALL: tasks.length,
-    RUNNING: 0,
-    QUEUED: 0,
-    COMPLETED: 0,
-    CANCELED: 0,
-  };
-  for (const task of tasks) {
-    if (counts[task.status] !== undefined) {
-      counts[task.status] += 1;
+function pickTickStep(spanMs) {
+  const steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].map(
+    (s) => s * 1000
+  );
+  return steps.find((s) => spanMs / s <= 8) || steps.at(-1);
+}
+
+function formatTick(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `+${s}秒`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `+${m}分`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? `+${h}时${rm}分` : `+${h}小时`;
+}
+
+function fitText(text, maxPx) {
+  let width = 0;
+  let out = "";
+  for (const ch of text) {
+    const w = ch.charCodeAt(0) > 255 ? 11 : 6.4;
+    if (width + w > maxPx - 8) return out ? `${out}…` : "";
+    width += w;
+    out += ch;
+  }
+  return out;
+}
+
+function renderTimeline() {
+  const container = els.timeline;
+  if (!state.overview || !state.sim || container.hidden) return;
+  const { nodes } = state.overview;
+  const sim = state.sim;
+
+  if (!sim.segments.length) {
+    container.replaceChildren(
+      el("div", "timeline-empty", "集群当前没有运行或排队中的任务。提交任务后，这里会按 Best Fit 推演每张 GPU 的占用时间线。")
+    );
+    return;
+  }
+
+  const width = Math.max(container.clientWidth || 0, 560);
+  const labelW = 96;
+  const padR = 18;
+  const rowH = 26;
+  const headerH = 24;
+  const groupGap = 10;
+  const plotW = width - labelW - padR;
+  const spanMs = Math.max(sim.horizon - sim.now, 60 * 1000) * 1.06;
+  const step = pickTickStep(spanMs);
+  const x = (ms) => labelW + ((ms - sim.now) / spanMs) * plotW;
+
+  const rowY = new Map();
+  let y = headerH;
+  nodes.forEach((node, nIdx) => {
+    for (let s = 0; s < node.capacity; s += 1) {
+      rowY.set(`${node.node_id}:${s}`, y);
+      y += rowH;
     }
+    if (nIdx < nodes.length - 1) y += groupGap;
+  });
+  const height = y + 6;
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    width: "100%",
+    height,
+    class: "timeline-svg",
+    role: "img",
+  });
+  svg.setAttribute("aria-label", "按 Best Fit 推演的 GPU 占用时间线");
+
+  const defs = svgEl("defs");
+  const pattern = svgEl("pattern", {
+    id: "tl-stripes",
+    width: 6,
+    height: 6,
+    patternUnits: "userSpaceOnUse",
+    patternTransform: "rotate(45)",
+  });
+  pattern.append(svgEl("rect", { width: 3, height: 6, class: "tl-stripe" }));
+  defs.append(pattern);
+  svg.append(defs);
+
+  // Node groups & slot rows
+  let gy = headerH;
+  nodes.forEach((node) => {
+    const gh = node.capacity * rowH;
+    svg.append(svgEl("rect", { x: 0, y: gy, width, height: gh, class: "tl-group-bg", rx: 6 }));
+    const nodeLabel = svgEl("text", { x: 10, y: gy + gh / 2 + 4, class: "tl-node-label" });
+    nodeLabel.textContent = node.node_id;
+    svg.append(nodeLabel);
+    for (let s = 0; s < node.capacity; s += 1) {
+      const ry = gy + s * rowH;
+      const slotLabel = svgEl("text", { x: labelW - 8, y: ry + rowH / 2 + 4, class: "tl-slot-label", "text-anchor": "end" });
+      slotLabel.textContent = `GPU ${s}`;
+      svg.append(slotLabel);
+      if (s > 0) svg.append(svgEl("line", { x1: labelW, x2: width - padR, y1: ry, y2: ry, class: "tl-row-line" }));
+    }
+    gy += gh + groupGap;
+  });
+
+  // Time grid
+  for (let t = 0; t <= spanMs; t += step) {
+    const gx = x(sim.now + t);
+    svg.append(svgEl("line", { x1: gx, x2: gx, y1: headerH - 4, y2: height - 4, class: "tl-grid" }));
+    const label = svgEl("text", { x: gx, y: 14, class: "tl-tick", "text-anchor": t === 0 ? "start" : "middle" });
+    label.textContent = t === 0 ? "现在" : formatTick(t);
+    svg.append(label);
+  }
+
+  // Bars
+  for (const seg of sim.segments) {
+    const top = rowY.get(`${seg.node}:${seg.slot}`);
+    if (top === undefined) continue;
+    const task = state.taskMap.get(seg.taskId);
+    if (!task) continue;
+    const palette = paletteFor(seg.taskId);
+    const x0 = x(seg.start);
+    const w = Math.max(x(seg.end) - x0, 3);
+    const g = svgEl("g", { class: `tl-bar tl-${seg.kind}` });
+    g.dataset.taskId = String(seg.taskId);
+    g.dataset.openDetail = String(seg.taskId);
+    const rect = svgEl("rect", {
+      x: x0,
+      y: top + 3,
+      width: w,
+      height: rowH - 6,
+      rx: 4,
+      fill: seg.kind === "running" ? palette.bg : "#ffffff",
+      stroke: palette.border,
+    });
+    g.append(rect);
+    if (seg.overdue) {
+      g.append(svgEl("rect", { x: x0, y: top + 3, width: w, height: rowH - 6, rx: 4, fill: "url(#tl-stripes)" }));
+    }
+    const text = fitText(`#${task.id} ${task.name}${seg.kind === "projected" ? "（预计）" : ""}`, w);
+    if (text) {
+      const label = svgEl("text", { x: x0 + 6, y: top + rowH / 2 + 4, class: "tl-bar-label", fill: palette.fg });
+      label.textContent = text;
+      g.append(label);
+    }
+    const title = svgEl("title");
+    title.textContent =
+      `${taskLabel(task)} · ${seg.node} GPU ${seg.slot}\n` +
+      (seg.kind === "running"
+        ? `运行中，预计 ${formatClockMs(seg.end)} 结束${seg.overdue ? "（已超出历史预估）" : ""}`
+        : `排队中，预计 ${formatClockMs(seg.start)} 启动、${formatClockMs(seg.end)} 结束`);
+    g.append(title);
+    svg.append(g);
+  }
+
+  // "Now" marker
+  svg.append(svgEl("line", { x1: x(sim.now), x2: x(sim.now), y1: headerH - 6, y2: height - 2, class: "tl-now" }));
+
+  const note = el(
+    "p",
+    "timeline-note",
+    `横轴从现在开始，共约 ${fmt(spanMs)}。实线框为运行中任务的预计剩余时间，虚线框为排队任务的预计启动与运行区间，斜纹表示已超出历史预估。运行时长取已完成任务的中位数（${confidenceLevel().text}）。`
+  );
+  container.replaceChildren(svg, note);
+  applyHoverLink();
+}
+
+function applyClusterView() {
+  const timeline = prefs.clusterView === "timeline";
+  els.nodesContainer.hidden = timeline;
+  els.timeline.hidden = !timeline;
+  for (const btn of els.clusterViewSwitch.querySelectorAll(".segmented-btn")) {
+    const active = btn.dataset.view === prefs.clusterView;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  if (timeline) renderTimeline();
+}
+
+/* -------------------- Queue Panel -------------------- */
+function renderEstimateBasis() {
+  const runtime = state.runtime;
+  if (!runtime) {
+    els.estimateBasis.replaceChildren();
+    return;
+  }
+  const conf = confidenceLevel();
+  const chips = [1, 2, 3, 4].map((g) => {
+    const est = runtime.estimate(g);
+    const chip = el("span", `basis-chip source-${est.source}`);
+    chip.title = describeEstimateSource(est);
+    chip.append(el("strong", "", `${g} 卡`), document.createTextNode(` ${fmt(est.ms)}`));
+    return chip;
+  });
+  els.estimateBasis.replaceChildren(
+    el("span", "basis-label", "单任务运行时长估算："),
+    ...chips,
+    el("span", `confidence conf-${conf.level}`, conf.text)
+  );
+}
+
+function buildQueueItem(task, total) {
+  const q = state.sim?.queued.get(task.id);
+  const exp = state.explanations.get(task.id);
+  const li = el("li", "queue-item");
+  li.dataset.taskId = String(task.id);
+  li.dataset.openDetail = String(task.id);
+  li.tabIndex = 0;
+  if (state.highlightedTaskIds.has(task.id)) li.classList.add("is-highlighted");
+
+  const rank = el("div", "queue-rank");
+  rank.append(el("span", "queue-rank-num", q ? String(q.rank) : "?"), el("span", "queue-rank-of", `/ ${total}`));
+
+  const main = el("div", "queue-main");
+  const title = el("div", "queue-title");
+  title.append(el("strong", "queue-name", task.name), el("code", "", `#${task.id}`), gpuBadge(task.gpu_count));
+  if (exp) title.append(el("span", `reason-tag reason-${exp.code}`, exp.label));
+  main.append(title);
+  if (exp) {
+    main.append(el("p", "queue-headline", exp.headline));
+    const list = el("ul", "queue-details");
+    for (const detail of exp.details) list.append(el("li", `detail-${detail.kind}`, detail.text));
+    main.append(list);
+  }
+
+  const eta = el("div", "queue-eta");
+  eta.append(el("span", "eta-label", "预计等待"), live("eta-wait", task.id, "eta-value"));
+  if (q && q.estStart !== null) {
+    const when = el("span", "eta-sub");
+    when.append(document.createTextNode("≈ "), live("eta-start", task.id), document.createTextNode(` 在 ${q.node} 启动`));
+    eta.append(when);
+  }
+  const waited = el("span", "eta-sub");
+  waited.append(document.createTextNode("已等待 "), live("waited", task.id));
+  eta.append(waited);
+  if (q && q.triggers.length) {
+    const names = q.triggers.map((id) => `#${id}`).join("、");
+    eta.append(el("span", "eta-trigger", `等待 ${names} 结束`));
+  } else if (q && q.estStart !== null && q.estWait < 1000) {
+    eta.append(el("span", "eta-trigger", "资源已就绪"));
+  }
+
+  li.append(rank, main, eta);
+  return li;
+}
+
+function renderQueue(overview) {
+  renderEstimateBasis();
+  const queued = overview.tasks.filter((t) => t.status === "QUEUED").sort((a, b) => a.id - b.id);
+  if (!queued.length) {
+    const li = el("li", "queue-empty");
+    const nextFree = Array.from(state.sim?.running.values() || []).sort((a, b) => a.estEnd - b.estEnd)[0];
+    li.append(el("strong", "", "队列为空"), el("span", "", "所有已提交任务都已获得 GPU，新任务只要单节点放得下就会立即运行。"));
+    if (nextFree) {
+      const t = state.taskMap.get(nextFree.taskId);
+      const line = el("span", "queue-empty-sub");
+      line.append(
+        document.createTextNode(`最早释放预计来自 ${taskLabel(t)}（${nextFree.node}，${t?.gpu_count} 卡），`),
+        live("remaining", nextFree.taskId)
+      );
+      li.append(line);
+    }
+    els.queueList.replaceChildren(li);
+    return;
+  }
+  els.queueList.replaceChildren(...queued.map((t) => buildQueueItem(t, queued.length)));
+}
+
+/* -------------------- Task Table -------------------- */
+function updateFilterCounts(tasks) {
+  const counts = { ALL: tasks.length, RUNNING: 0, QUEUED: 0, COMPLETED: 0, CANCELED: 0 };
+  for (const task of tasks) {
+    if (counts[task.status] !== undefined) counts[task.status] += 1;
   }
   for (const badge of els.statusFilters.querySelectorAll("[data-count]")) {
     badge.textContent = String(counts[badge.dataset.count] ?? 0);
   }
 }
 
-function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
-  const row = el("tr");
-  if (state.highlightedTaskIds.has(task.id)) {
-    row.classList.add("is-highlighted");
+function filtersActive() {
+  return (
+    prefs.status !== "ALL" ||
+    prefs.node !== "ALL" ||
+    prefs.gpu.length > 0 ||
+    state.searchQuery.trim() !== ""
+  );
+}
+
+function syncFilterControls() {
+  for (const btn of els.statusFilters.querySelectorAll(".filter-tab")) {
+    const active = btn.dataset.status === prefs.status;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  for (const chip of els.filterGpu.querySelectorAll(".chip-btn")) {
+    const active = prefs.gpu.includes(Number(chip.dataset.gpu));
+    chip.classList.toggle("is-active", active);
+    chip.setAttribute("aria-pressed", String(active));
+  }
+  if (els.filterNode.querySelector(`option[value="${CSS.escape(prefs.node)}"]`)) {
+    els.filterNode.value = prefs.node;
   }
 
-  // ID
-  row.append(el("td", "cell-id", `#${task.id}`));
+  const value = `${prefs.sortKey}-${prefs.sortDir}`;
+  let custom = els.taskSort.querySelector('option[data-custom="1"]');
+  const exists = Array.from(els.taskSort.options).some((o) => o.value === value && !o.dataset.custom);
+  if (exists) {
+    if (custom) custom.remove();
+  } else {
+    if (!custom) {
+      custom = el("option");
+      custom.dataset.custom = "1";
+      els.taskSort.append(custom);
+    }
+    custom.value = value;
+    custom.textContent = `${SORT_LABELS[prefs.sortKey]} ${prefs.sortDir === "asc" ? "↑" : "↓"}（表头排序）`;
+  }
+  els.taskSort.value = value;
 
-  // Name
+  for (const btn of els.tasksHead.querySelectorAll(".th-sort")) {
+    const active = btn.dataset.sort === prefs.sortKey;
+    btn.classList.toggle("is-sorted", active);
+    btn.dataset.dir = active ? prefs.sortDir : "";
+    btn.closest("th").setAttribute("aria-sort", active ? (prefs.sortDir === "asc" ? "ascending" : "descending") : "none");
+  }
+  els.resetFilters.hidden = !filtersActive();
+}
+
+function syncNodeFilterOptions(nodes) {
+  const key = nodes.map((n) => n.node_id).join("|");
+  if (key === state.nodeOptionsKey) return;
+  state.nodeOptionsKey = key;
+  const options = [el("option", "", "全部节点"), el("option", "", "未分配节点")];
+  options[0].value = "ALL";
+  options[1].value = "NONE";
+  for (const node of nodes) {
+    const opt = el("option", "", node.node_id);
+    opt.value = node.node_id;
+    options.push(opt);
+  }
+  els.filterNode.replaceChildren(...options);
+  if (!options.some((o) => o.value === prefs.node)) prefs.node = "ALL";
+  els.filterNode.value = prefs.node;
+}
+
+function buildTaskRow(task) {
+  const row = el("tr", `task-row row-${task.status}`);
+  row.dataset.taskId = String(task.id);
+  row.dataset.openDetail = String(task.id);
+  row.tabIndex = 0;
+  if (state.highlightedTaskIds.has(task.id)) row.classList.add("is-highlighted");
+  if (state.activeDetailTaskId === task.id) row.classList.add("is-active");
+
+  const q = state.sim?.queued.get(task.id);
+  const r = state.sim?.running.get(task.id);
+
+  row.append(el("td", "cell-id", `#${task.id}`));
   row.append(el("td", "cell-name", task.name));
 
-  // GPU count with visual pips
   const gpuCell = el("td");
-  const gpuBadge = el("span", "gpu-badge");
-  const pips = el("span", "gpu-pips");
-  pips.setAttribute("aria-hidden", "true");
-  for (let i = 0; i < task.gpu_count; i += 1) {
-    pips.append(el("span", "gpu-pip"));
-  }
-  gpuBadge.append(el("span", "", `${task.gpu_count} 卡`), pips);
-  gpuCell.append(gpuBadge);
+  gpuCell.append(gpuBadge(task.gpu_count));
   row.append(gpuCell);
 
-  // Status + Queued Explanation
-  const statusCell = el("td");
-  const statusText = `${task.status} · ${STATUS_LABELS[task.status] || task.status}`;
-  statusCell.append(el("span", `status-pill status-${task.status}`, statusText));
-
+  // Status + scheduling explanation
+  const statusCell = el("td", "status-cell");
+  statusCell.append(statusPill(task.status));
   if (task.status === "QUEUED") {
+    const exp = state.explanations.get(task.id);
     const reason = el("span", "status-reason");
-    const rank = queueRankMap.get(task.id);
-    if (rank !== undefined) {
-      reason.append(el("span", "queue-rank-tag", `队列第 ${rank} 位`));
+    if (q) reason.append(el("span", "queue-rank-tag", `队列第 ${q.rank} 位`));
+    if (exp) {
+      reason.append(el("span", `reason-tag reason-${exp.code}`, exp.label));
+      reason.append(document.createTextNode(exp.headline));
+    } else {
+      reason.append(document.createTextNode(QUEUED_REASON));
     }
-    const extraFragmentNote =
-      totalFree >= task.gpu_count
-        ? `（当前集群总空闲 ${totalFree} 卡，但最大单节点仅空 ${maxSingleFree} 卡）`
-        : "";
-    reason.append(document.createTextNode(`${QUEUED_REASON}${extraFragmentNote}`));
     statusCell.append(reason);
+    const eta = el("span", "status-eta");
+    eta.append(document.createTextNode("预计等待 "), live("eta-wait", task.id, "eta-strong"));
+    if (q?.node) eta.append(document.createTextNode(` · 预计落在 ${q.node}`));
+    statusCell.append(eta);
+  } else if (task.status === "RUNNING") {
+    const run = el("span", "status-run");
+    run.append(document.createTextNode("预计剩余 "), live("remaining", task.id));
+    statusCell.append(run, liveProgress(task.id));
+  } else if (task.status === "CANCELED" && !task.started_at) {
+    statusCell.append(el("span", "status-note", "排队期间取消，未占用 GPU"));
   }
   row.append(statusCell);
 
-  // Current Node
+  // Node
   const nodeCell = el("td");
   if (task.node_id) {
     nodeCell.append(el("span", "node-pill", task.node_id));
+    if (r?.slots.length) nodeCell.append(el("span", "slot-hint", formatSlots(r.slots)));
+  } else if (q?.node) {
+    nodeCell.append(el("span", "node-predicted", `预计 ${q.node}`));
   } else {
     nodeCell.append(el("span", "node-empty", "—"));
   }
   row.append(nodeCell);
+
+  // Durations
+  const durCell = el("td", "duration-cell");
+  if (task.status === "QUEUED") {
+    const line = el("span", "dur-main");
+    line.append(document.createTextNode("已等待 "), live("waited", task.id));
+    durCell.append(line);
+  } else if (task.status === "RUNNING") {
+    const line = el("span", "dur-main");
+    line.append(document.createTextNode("已运行 "), live("runtime", task.id));
+    durCell.append(line, el("span", "dur-sub", `排队 ${fmt(M.waitedMs(task, nowMs()))}`));
+  } else {
+    const runMs = M.runtimeMs(task, nowMs());
+    durCell.append(
+      el("span", "dur-main", runMs !== null ? `运行 ${fmt(runMs)}` : "未运行"),
+      el("span", "dur-sub", `排队 ${fmt(M.waitedMs(task, nowMs()))}`)
+    );
+  }
+  row.append(durCell);
 
   // Timestamps
   const timeCell = el("td", "time-cell");
   const createdLine = el("span", "", `创建 ${formatTimestamp(task.created_at)}`);
   createdLine.title = `创建时间：${formatFullDateTime(task.created_at)}`;
   timeCell.append(createdLine);
-
   if (task.started_at) {
     const startedLine = el("span", "", `启动 ${formatTimestamp(task.started_at)}`);
     startedLine.title = `开始运行：${formatFullDateTime(task.started_at)}`;
@@ -659,7 +1552,6 @@ function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
     completeBtn.addEventListener("click", () => performTaskAction(task, "complete"));
     group.append(completeBtn);
   }
-
   if (task.status === "RUNNING" || task.status === "QUEUED") {
     const cancelBtn = el("button", "btn btn-sm btn-danger-outline", "取消");
     cancelBtn.type = "button";
@@ -667,7 +1559,6 @@ function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
     cancelBtn.addEventListener("click", () => performTaskAction(task, "cancel"));
     group.append(cancelBtn);
   }
-
   const detailBtn = el("button", "btn btn-sm btn-ghost", "详情");
   detailBtn.type = "button";
   detailBtn.addEventListener("click", () => openTaskDetail(task.id));
@@ -681,98 +1572,133 @@ function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
 function renderTasks(overview) {
   const { tasks, nodes } = overview;
   updateFilterCounts(tasks);
+  syncNodeFilterOptions(nodes);
+  syncFilterControls();
 
-  const totalFree = nodes.reduce((s, n) => s + n.free, 0);
-  const maxSingleFree = nodes.reduce((m, n) => Math.max(m, n.free), 0);
-
-  // Persistent queue rank based on ascending ID
-  const queuedOrdered = tasks.filter((t) => t.status === "QUEUED").sort((a, b) => a.id - b.id);
-  const queueRankMap = new Map();
-  queuedOrdered.forEach((t, idx) => queueRankMap.set(t.id, idx + 1));
-
-  if (queuedOrdered.length > 0) {
+  const queuedCount = tasks.filter((t) => t.status === "QUEUED").length;
+  if (queuedCount > 0) {
+    const totalFree = nodes.reduce((s, n) => s + n.free, 0);
+    const maxSingleFree = nodes.reduce((m, n) => Math.max(m, n.free), 0);
     els.queueNotice.hidden = false;
     els.queueNotice.textContent =
-      `当前有 ${queuedOrdered.length} 个任务处于排队状态：${QUEUED_REASON} ` +
-      `集群总空闲 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡；任一运行中任务释放资源后，系统将按入队 ID 顺序自动扫描并补位。`;
+      `当前有 ${queuedCount} 个任务处于排队状态：${QUEUED_REASON} ` +
+      `集群总空闲 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡；任一运行中任务释放资源后，系统将按入队 ID 顺序自动扫描并补位。逐个任务的原因与预计等待见上方「等待队列」。`;
   } else {
     els.queueNotice.hidden = true;
   }
 
-  const query = state.searchQuery.trim().toLowerCase();
-  let visible = tasks.filter((task) => {
-    if (state.statusFilter !== "ALL" && task.status !== state.statusFilter) {
-      return false;
-    }
-    if (!query) return true;
-    return (
-      String(task.id).includes(query) ||
-      `#${task.id}`.includes(query) ||
-      task.name.toLowerCase().includes(query) ||
-      (task.node_id && task.node_id.toLowerCase().includes(query)) ||
-      task.status.toLowerCase().includes(query)
-    );
-  });
-
-  visible = visible.slice().sort((a, b) =>
-    state.sortOrder === "id-desc" ? b.id - a.id : a.id - b.id
+  const visible = M.filterAndSortTasks(
+    tasks,
+    {
+      status: prefs.status,
+      node: prefs.node,
+      gpu: prefs.gpu,
+      query: state.searchQuery,
+      sortKey: prefs.sortKey,
+      sortDir: prefs.sortDir,
+    },
+    { now: nowMs(), sim: state.sim }
   );
+  state.visibleTaskIds = visible.map((t) => t.id);
+  els.taskCount.textContent = filtersActive()
+    ? `筛选结果 ${visible.length} / ${tasks.length} 条`
+    : `共 ${tasks.length} 条`;
 
   if (!visible.length) {
     const emptyRow = el("tr", "empty-row");
     const cell = el(
       "td",
       "",
-      tasks.length === 0
-        ? "暂无任务记录，可在上方提交首个 GPU 任务。"
-        : "当前筛选条件下没有匹配的任务。"
+      tasks.length === 0 ? "暂无任务记录，可在上方提交首个 GPU 任务。" : "当前筛选条件下没有匹配的任务。"
     );
-    cell.colSpan = 7;
+    cell.colSpan = 8;
+    if (tasks.length) {
+      const clear = el("button", "btn btn-ghost btn-sm", "清除筛选");
+      clear.type = "button";
+      clear.addEventListener("click", resetFilters);
+      cell.append(document.createTextNode(" "), clear);
+    }
     emptyRow.append(cell);
     els.tasksBody.replaceChildren(emptyRow);
     return;
   }
-
-  const rows = visible.map((task) =>
-    buildTaskRow(task, queueRankMap, totalFree, maxSingleFree)
-  );
-  els.tasksBody.replaceChildren(...rows);
+  els.tasksBody.replaceChildren(...visible.map(buildTaskRow));
+  applyHoverLink();
 }
 
-function renderOverview(overview) {
+function resetFilters() {
+  prefs.status = "ALL";
+  prefs.node = "ALL";
+  prefs.gpu = [];
+  prefs.sortKey = "id";
+  prefs.sortDir = "asc";
+  state.searchQuery = "";
+  els.taskSearch.value = "";
+  savePrefs();
+  if (state.overview) renderTasks(state.overview);
+  else syncFilterControls();
+}
+
+/* -------------------- Rendering Orchestration -------------------- */
+function renderAll() {
+  const overview = state.overview;
+  if (!overview) return;
+  computeModel();
   renderKpis(overview);
-  renderNodes(overview);
+  renderCluster(overview);
+  renderQueue(overview);
   renderTasks(overview);
   renderSubmitPreview();
+  updateDocumentTitle();
+  if (els.detailDialog.open && state.activeDetailTaskId !== null) {
+    const task = state.taskMap.get(state.activeDetailTaskId);
+    if (task) renderTaskDetailContent(task);
+  }
+}
+
+function applyHoverLink() {
+  for (const node of document.querySelectorAll(".is-linked")) node.classList.remove("is-linked");
+  if (state.hoverTaskId === null) return;
+  for (const node of document.querySelectorAll(`[data-task-id="${state.hoverTaskId}"]`)) {
+    node.classList.add("is-linked");
+  }
 }
 
 /* -------------------- Snapshot Diff & Highlighting -------------------- */
 function markHighlighted(taskIds) {
   if (!taskIds.length) return;
-  for (const id of taskIds) {
-    state.highlightedTaskIds.add(id);
-  }
+  for (const id of taskIds) state.highlightedTaskIds.add(id);
   window.setTimeout(() => {
-    for (const id of taskIds) {
-      state.highlightedTaskIds.delete(id);
-    }
+    for (const id of taskIds) state.highlightedTaskIds.delete(id);
   }, 2400);
+}
+
+function seedTaskHistory(overview) {
+  for (const task of overview.tasks) {
+    recordTaskHistory(
+      task.id,
+      task.status,
+      `首次观测：${task.status}${task.node_id ? ` @ ${task.node_id}` : ""}`
+    );
+  }
 }
 
 function diffSnapshots(prevOverview, nextOverview, { logExternal = false } = {}) {
   const promoted = [];
   const added = [];
   const changed = [];
-
-  if (!prevOverview) {
-    return { promoted, added, changed };
-  }
+  if (!prevOverview) return { promoted, added, changed };
 
   const prevMap = new Map(prevOverview.tasks.map((t) => [t.id, t]));
   for (const nextTask of nextOverview.tasks) {
     const prevTask = prevMap.get(nextTask.id);
     if (!prevTask) {
       added.push(nextTask);
+      recordTaskHistory(
+        nextTask.id,
+        nextTask.status,
+        `提交，状态 ${nextTask.status}${nextTask.node_id ? `，分配至 ${nextTask.node_id}` : "，进入等待队列"}`
+      );
       if (logExternal) {
         pushEvent(
           nextTask.status === "QUEUED" ? "warning" : "info",
@@ -787,6 +1713,11 @@ function diffSnapshots(prevOverview, nextOverview, { logExternal = false } = {})
 
     if (prevTask.status === "QUEUED" && nextTask.status === "RUNNING") {
       promoted.push(nextTask);
+      recordTaskHistory(
+        nextTask.id,
+        nextTask.status,
+        `自动补位：QUEUED → RUNNING，分配至 ${nextTask.node_id}（排队 ${fmt(M.waitedMs(nextTask, nowMs()))}）`
+      );
       if (logExternal) {
         pushEvent(
           "success",
@@ -796,6 +1727,7 @@ function diffSnapshots(prevOverview, nextOverview, { logExternal = false } = {})
       }
     } else if (prevTask.status !== nextTask.status) {
       changed.push(nextTask);
+      recordTaskHistory(nextTask.id, nextTask.status, `${prevTask.status} → ${nextTask.status}`);
       if (logExternal) {
         pushEvent(
           "info",
@@ -805,20 +1737,60 @@ function diffSnapshots(prevOverview, nextOverview, { logExternal = false } = {})
       }
     }
   }
-
   return { promoted, added, changed };
 }
 
+function updateSlotLayout(nextOverview, { flashChanges }) {
+  const prevLayout = state.slotLayout;
+  state.slotLayout = M.assignStickySlots(prevLayout, nextOverview.nodes, nextOverview.tasks);
+  state.changedSlots = new Set();
+  if (flashChanges && prevLayout) {
+    for (const [node, slots] of Object.entries(state.slotLayout)) {
+      slots.forEach((id, idx) => {
+        const before = prevLayout[node] ? prevLayout[node][idx] ?? null : null;
+        if (before !== id) state.changedSlots.add(`${node}:${idx}`);
+      });
+    }
+  }
+  saveJSON(sessionStore, LAYOUT_KEY, state.slotLayout);
+}
+
 /* -------------------- Data Sync & Polling -------------------- */
+function currentPollDelay() {
+  if (state.failures > 0) {
+    return Math.min(prefs.pollMs * 2 ** state.failures, MAX_BACKOFF_MS);
+  }
+  return prefs.pollMs;
+}
+
 function scheduleNextPoll() {
   if (state.pollTimer !== null) {
     window.clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
-  if (!els.autoPoll.checked || document.hidden) return;
+  if (!els.autoPoll.checked || document.hidden) {
+    state.nextPollAt = null;
+    stopPollProgress();
+    updatePollCountdown();
+    return;
+  }
+  const delay = currentPollDelay();
+  state.nextPollAt = Date.now() + delay;
   state.pollTimer = window.setTimeout(() => {
     refreshOverview({ source: "poll" });
-  }, POLL_INTERVAL_MS);
+  }, delay);
+  startPollProgress(delay);
+  updatePollCountdown();
+}
+
+function updateClockSkew(headers) {
+  const header = headers && headers.get("date");
+  if (!header) return;
+  const server = Date.parse(header);
+  if (Number.isNaN(server)) return;
+  const skew = server - Date.now();
+  // The Date header has 1 s resolution; only correct clearly skewed clocks.
+  state.clockSkewMs = Math.abs(skew) > 2000 ? skew : 0;
 }
 
 async function refreshOverview({ source = "manual" } = {}) {
@@ -826,30 +1798,54 @@ async function refreshOverview({ source = "manual" } = {}) {
   if (source === "manual") {
     els.refreshBtn.disabled = true;
   }
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
-    const { data: nextOverview } = await apiRequest("/api/overview");
+    const { data: nextOverview, headers } = await apiRequest("/api/overview", {
+      signal: controller.signal,
+      cache: "no-store",
+    });
     if (revision !== state.latestRefresh) return null;
+    updateClockSkew(headers);
 
     const wasOffline = state.connected === false;
     const isInitial = state.overview === null;
     const prevOverview = state.overview;
+    const signature = JSON.stringify(nextOverview);
+    const changed = signature !== state.signature;
 
     state.overview = nextOverview;
+    state.signature = signature;
     state.connected = true;
+    state.failures = 0;
     state.lastSyncAt = new Date();
     clearReadError();
+    recordUtilHistory(nextOverview);
+
+    let diff = { promoted: [], added: [], changed: [] };
+    if (changed) {
+      state.taskMap = new Map(nextOverview.tasks.map((t) => [t.id, t]));
+      diff = diffSnapshots(prevOverview, nextOverview, {
+        logExternal: source === "poll" || source === "broadcast" || source === "focus",
+      });
+      if (isInitial) seedTaskHistory(nextOverview);
+      markHighlighted([...diff.promoted.map((t) => t.id), ...diff.added.map((t) => t.id)]);
+      updateSlotLayout(nextOverview, { flashChanges: !isInitial });
+      state.explanations = new Map(
+        nextOverview.tasks
+          .filter((t) => t.status === "QUEUED")
+          .map((t) => [t.id, M.explainQueued(t, nextOverview.nodes, nextOverview.tasks)])
+      );
+      renderAll();
+    } else {
+      // Snapshot unchanged: keep the DOM (hover, focus, selection) and only tick live values.
+      computeModel();
+      updateLiveFields();
+      renderSparkline();
+      updateDocumentTitle();
+    }
     updateConnectionBadge();
-
-    const diff = diffSnapshots(prevOverview, nextOverview, {
-      logExternal: source === "poll",
-    });
-    markHighlighted([
-      ...diff.promoted.map((t) => t.id),
-      ...diff.added.map((t) => t.id),
-    ]);
-
-    renderOverview(nextOverview);
 
     if (isInitial) {
       const runningCount = nextOverview.tasks.filter((t) => t.status === "RUNNING").length;
@@ -859,6 +1855,7 @@ async function refreshOverview({ source = "manual" } = {}) {
         "已同步",
         `已连接后端服务：共 ${nextOverview.tasks.length} 条任务（${runningCount} 运行 / ${queuedCount} 排队）`
       );
+      handleBootHash();
     } else if (wasOffline) {
       pushEvent(
         "success",
@@ -867,34 +1864,66 @@ async function refreshOverview({ source = "manual" } = {}) {
       );
     }
 
-    if (els.detailDialog.open && state.activeDetailTaskId !== null) {
-      const updated = nextOverview.tasks.find((t) => t.id === state.activeDetailTaskId);
-      if (updated) {
-        renderTaskDetailContent(updated);
-      }
-    }
-
-    return { overview: nextOverview, diff };
+    return { overview: nextOverview, diff, changed };
   } catch (error) {
     if (revision !== state.latestRefresh) return null;
     const wasOnline = state.connected !== false;
     state.connected = false;
+    state.failures += 1;
     updateConnectionBadge();
+    updateDocumentTitle();
 
+    const retryIn = els.autoPoll.checked ? ` 将在 ${Math.round(currentPollDelay() / 1000)} 秒后自动重试。` : "";
     showReadError(
       error.status === 0 ? "后端服务不可达" : `集群总览获取失败 (HTTP ${error.status})`,
-      error.message
+      `${error.message}${retryIn}`
     );
-
     if (wasOnline) {
       pushEvent("error", "连接异常", `读取 /api/overview 失败：${error.message}`);
     }
     return null;
   } finally {
+    window.clearTimeout(timeout);
     if (source === "manual") {
       els.refreshBtn.disabled = false;
     }
-    scheduleNextPoll();
+    if (revision === state.latestRefresh) {
+      scheduleNextPoll();
+    }
+  }
+}
+
+function setupBroadcast() {
+  if (!("BroadcastChannel" in window)) return;
+  try {
+    state.channel = new BroadcastChannel("gpu-console");
+    state.channel.addEventListener("message", (event) => {
+      if (event.data && event.data.type === "mutated") {
+        refreshOverview({ source: "broadcast" });
+      }
+    });
+  } catch {
+    state.channel = null;
+  }
+}
+
+function broadcastMutation() {
+  try {
+    state.channel?.postMessage({ type: "mutated", at: Date.now() });
+  } catch {
+    /* channel closed */
+  }
+}
+
+function tick() {
+  updatePollCountdown();
+  if (document.hidden || !state.overview) return;
+  state.tickCount += 1;
+  computeModel();
+  updateLiveFields();
+  updateSyncAgo();
+  if (prefs.clusterView === "timeline" && state.tickCount % TIMELINE_REFRESH_TICKS === 0) {
+    renderTimeline();
   }
 }
 
@@ -931,6 +1960,11 @@ async function handleSubmit(event) {
     );
 
     markHighlighted([task.id]);
+    els.nameInput.value = "";
+    els.gpuInput.value = "1";
+    syncQuickPills();
+    await refreshOverview({ source: "mutation" });
+    broadcastMutation();
 
     if (task.status === "RUNNING") {
       showFeedback(
@@ -944,30 +1978,29 @@ async function handleSubmit(event) {
         `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ 分配至 ${task.node_id} 运行`
       );
     } else {
+      const q = state.sim?.queued.get(task.id);
+      const exp = state.explanations.get(task.id);
+      const etaText =
+        q && q.estWait !== null
+          ? `队列第 ${q.rank} 位，预计等待约 ${fmt(q.estWait)}（≈ ${formatClockMs(q.estStart)} 在 ${q.node} 启动）。`
+          : "";
       showFeedback(
         "warning",
         `HTTP ${status} · 任务 #${task.id}「${task.name}」已受理并排队（QUEUED）`,
-        `${QUEUED_REASON} 当前未占用 GPU，无需重复提交；待单节点空闲达到 ${task.gpu_count} 卡后将自动运行。`
+        `${exp ? exp.headline : QUEUED_REASON} ${etaText}当前未占用 GPU，无需重复提交；待单节点空闲达到 ${task.gpu_count} 卡后将自动运行。`
       );
       pushEvent(
         "warning",
         "已排队",
-        `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ 资源不足进入 QUEUED`
+        `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ 进入 QUEUED${exp ? `（${exp.label}）` : ""}`
       );
     }
-
-    els.nameInput.value = "";
-    els.gpuInput.value = "1";
-    syncQuickPills();
-    await refreshOverview({ source: "mutation" });
   } catch (error) {
     if (error instanceof ApiError && Object.keys(error.fieldErrors).length > 0) {
       applyFieldErrors(error.fieldErrors);
     }
     const detail =
-      error.status === 422
-        ? "任务列表与节点资源未发生变更，请修正红色高亮字段后重试。"
-        : "";
+      error.status === 422 ? "任务列表与节点资源未发生变更，请修正红色高亮字段后重试。" : "";
     showFeedback("error", error.message, detail);
     pushEvent("error", error.status === 422 ? "输入异常" : "提交失败", error.message);
     await refreshOverview({ source: "mutation" });
@@ -982,23 +2015,17 @@ async function handleSubmit(event) {
 async function performTaskAction(task, action, { fromDialog = false } = {}) {
   const actionLabel = action === "complete" ? "完成" : "取消";
   state.pendingTaskIds.add(task.id);
-  if (state.overview) {
-    renderTasks(state.overview);
-  }
+  if (state.overview) renderTasks(state.overview);
 
   try {
-    const { status, data: updated } = await apiRequest(
-      `/api/tasks/${task.id}/${action}`,
-      { method: "POST" }
-    );
+    const { status, data: updated } = await apiRequest(`/api/tasks/${task.id}/${action}`, { method: "POST" });
 
     const synced = await refreshOverview({ source: "mutation" });
+    broadcastMutation();
     const promoted = synced?.diff?.promoted || [];
 
     const backfillSummary = promoted.length
-      ? `自动补位：${promoted
-          .map((t) => `#${t.id}「${t.name}」→ ${t.node_id}(${t.gpu_count}卡)`)
-          .join("，")}`
+      ? `自动补位：${promoted.map((t) => `#${t.id}「${t.name}」→ ${t.node_id}(${t.gpu_count}卡)`).join("，")}`
       : "";
 
     const isIdempotent = task.status === updated.status;
@@ -1023,9 +2050,9 @@ async function performTaskAction(task, action, { fromDialog = false } = {}) {
         : `任务 #${updated.id}「${updated.name}」→ ${updated.status}`
     );
 
-    if (fromDialog) {
+    if (fromDialog && state.activeDetailTaskId === updated.id) {
       showDetailFeedback("success", `${title}${detail ? ` · ${detail}` : ""}`);
-      renderTaskDetailContent(updated);
+      renderTaskDetailContent(state.taskMap.get(updated.id) || updated);
     }
   } catch (error) {
     showFeedback("error", `对任务 #${task.id} 执行${actionLabel}失败 · ${error.message}`);
@@ -1034,15 +2061,11 @@ async function performTaskAction(task, action, { fromDialog = false } = {}) {
       error.status === 409 ? "状态冲突" : error.status === 404 ? "未找到" : "操作失败",
       `对任务 #${task.id} 执行${actionLabel}失败：${error.message}`
     );
-    if (fromDialog) {
-      showDetailFeedback("error", error.message);
-    }
+    if (fromDialog) showDetailFeedback("error", error.message);
     await refreshOverview({ source: "mutation" });
   } finally {
     state.pendingTaskIds.delete(task.id);
-    if (state.overview) {
-      renderTasks(state.overview);
-    }
+    if (state.overview) renderTasks(state.overview);
   }
 }
 
@@ -1058,9 +2081,237 @@ function clearDetailFeedback() {
   els.detailFeedback.textContent = "";
 }
 
+function buildLifecycle(task) {
+  const q = state.sim?.queued.get(task.id);
+  const r = state.sim?.running.get(task.id);
+  const now = nowMs();
+  const canceledInQueue = task.status === "CANCELED" && !task.started_at;
+
+  const steps = [
+    {
+      label: "提交",
+      state: "done",
+      time: formatTimestamp(task.created_at),
+      note: "进入调度",
+    },
+    {
+      label: "排队",
+      state: task.status === "QUEUED" ? "current" : "done",
+      time: task.status === "QUEUED" ? null : fmt(M.waitedMs(task, now)),
+      liveKind: task.status === "QUEUED" ? "waited" : null,
+      note: task.status === "QUEUED" ? `第 ${q?.rank ?? "?"} 位` : canceledInQueue ? "期间被取消" : "等待时长",
+    },
+    {
+      label: "运行",
+      state: canceledInQueue
+        ? "skipped"
+        : task.status === "RUNNING"
+        ? "current"
+        : task.status === "QUEUED"
+        ? "pending"
+        : "done",
+      time: canceledInQueue
+        ? "未运行"
+        : task.status === "QUEUED"
+        ? q && q.estStart !== null
+          ? `≈ ${formatClockMs(q.estStart)}`
+          : "待定"
+        : task.status === "RUNNING"
+        ? null
+        : fmt(M.runtimeMs(task, now)),
+      liveKind: task.status === "RUNNING" ? "runtime" : null,
+      note:
+        task.status === "QUEUED"
+          ? "预计开始"
+          : task.status === "RUNNING"
+          ? `${task.node_id} · ${formatSlots(r?.slots)}`
+          : canceledInQueue
+          ? ""
+          : "运行时长",
+    },
+    {
+      label: task.status === "CANCELED" ? "取消" : "完成",
+      state: task.status === "COMPLETED" || task.status === "CANCELED" ? "done" : "pending",
+      time: task.finished_at
+        ? formatTimestamp(task.finished_at)
+        : r
+        ? `≈ ${formatClockMs(r.estEnd)}`
+        : q && q.estEnd !== null
+        ? `≈ ${formatClockMs(q.estEnd)}`
+        : "待定",
+      note: task.finished_at ? (task.status === "CANCELED" ? "已取消" : "已完成") : "预计结束",
+    },
+  ];
+
+  const ol = el("ol", "lifecycle");
+  for (const step of steps) {
+    const li = el("li", `lifecycle-step is-${step.state}`);
+    li.append(el("span", "lifecycle-dot"), el("span", "lifecycle-label", step.label));
+    const time = el("span", "lifecycle-time");
+    if (step.liveKind) time.append(live(step.liveKind, task.id));
+    else time.textContent = step.time ?? "—";
+    li.append(time);
+    if (step.note) li.append(el("span", "lifecycle-note", step.note));
+    ol.append(li);
+  }
+  return ol;
+}
+
+function buildMiniSlots(nodeId, highlight, mode) {
+  const node = state.overview?.nodes.find((n) => n.node_id === nodeId);
+  const wrap = el("div", "mini-slots");
+  if (!node) return wrap;
+  const layout = (state.slotLayout && state.slotLayout[nodeId]) || [];
+  for (let i = 0; i < node.capacity; i += 1) {
+    const cell = el("span", "mini-slot", `GPU ${i}`);
+    if (highlight.includes(i)) cell.classList.add(mode === "projected" ? "is-projected" : "is-self");
+    else if (layout[i] !== null && layout[i] !== undefined) cell.classList.add("is-busy");
+    wrap.append(cell);
+  }
+  return wrap;
+}
+
+function metric(label, valueNode, extraClass = "") {
+  const box = el("div", `metric ${extraClass}`.trim());
+  box.append(el("span", "metric-label", label));
+  const value = el("span", "metric-value");
+  if (valueNode instanceof Node) value.append(valueNode);
+  else value.textContent = String(valueNode);
+  box.append(value);
+  return box;
+}
+
+function buildInsight(task) {
+  const section = el("section", "detail-section detail-insight");
+  const sim = state.sim;
+  const now = nowMs();
+
+  if (task.status === "QUEUED") {
+    const q = sim?.queued.get(task.id);
+    const exp = state.explanations.get(task.id);
+    const total = (state.overview?.tasks || []).filter((t) => t.status === "QUEUED").length;
+    section.append(el("h4", "", "排队原因"));
+    if (exp) {
+      const card = el("div", `reason-card reason-card-${exp.code}`);
+      const head = el("div", "reason-card-head");
+      head.append(el("span", `reason-tag reason-${exp.code}`, exp.label), el("span", "", exp.headline));
+      const list = el("ul", "reason-list");
+      for (const d of exp.details) list.append(el("li", `detail-${d.kind}`, d.text));
+      card.append(head, list);
+      section.append(card);
+    } else {
+      section.append(el("p", "panel-caption", QUEUED_REASON));
+    }
+
+    section.append(el("h4", "", "预估等待"));
+    const grid = el("div", "metric-grid");
+    grid.append(
+      metric("队列位置", q ? `${q.rank} / ${total}` : "—"),
+      metric("预计等待", live("eta-wait", task.id), "is-emphasis"),
+      metric("预计启动", live("eta-start", task.id)),
+      metric("已等待", live("waited", task.id)),
+      metric("预计节点", q?.node ? `${q.node} · ${formatSlots(q.slots)}` : "—"),
+      metric("自身预计运行", q ? fmt(q.estimate.ms) : "—")
+    );
+    section.append(grid);
+    if (q?.node) section.append(buildMiniSlots(q.node, q.slots, "projected"));
+    const triggerText = q?.triggers.length
+      ? `推演依据：${q.triggers.map((id) => taskLabel(state.taskMap.get(id)) || `#${id}`).join("、")} 结束后，${q.node} 的空闲 GPU 将达到 ${task.gpu_count} 卡。`
+      : q?.impossible
+      ? "该任务的 GPU 需求超过任一节点容量，无法估算。"
+      : "推演依据：按 Best Fit 策略逐个回放资源释放事件。";
+    section.append(el("p", "insight-note", `${triggerText} 运行时长依据：${confidenceLevel().text}。实际结束时间由用户手动决定，估算仅供参考。`));
+  } else if (task.status === "RUNNING") {
+    const r = sim?.running.get(task.id);
+    section.append(el("h4", "", "运行状态"));
+    const grid = el("div", "metric-grid");
+    grid.append(
+      metric("已运行", live("runtime", task.id)),
+      metric("预计剩余", live("remaining", task.id), r?.overdue ? "is-warn" : "is-emphasis"),
+      metric("预计结束", live("est-end", task.id)),
+      metric("占用 GPU", `${task.node_id} · ${formatSlots(r?.slots)}`),
+      metric("排队耗时", fmt(M.waitedMs(task, now))),
+      metric("估算依据", r ? describeEstimateSource(r.estimate) : "—")
+    );
+    section.append(grid, liveProgress(task.id, "detail-progress"), buildMiniSlots(task.node_id, r?.slots || [], "self"));
+    const unblocks = Array.from(sim?.queued.values() || []).filter((q) => q.triggers.includes(task.id));
+    if (unblocks.length) {
+      section.append(
+        el(
+          "p",
+          "insight-note",
+          `该任务结束后预计启动：${unblocks.map((q) => taskLabel(state.taskMap.get(q.taskId))).join("、")}。`
+        )
+      );
+    }
+    if (r?.overdue) {
+      section.append(el("p", "insight-note is-warn", "运行时间已超过同规格历史中位数，剩余时间按额外 20%（至少 30 秒）估算。"));
+    }
+  } else {
+    const runMs = M.runtimeMs(task, now);
+    const waited = M.waitedMs(task, now);
+    section.append(el("h4", "", task.status === "COMPLETED" ? "执行结果" : "取消情况"));
+    const grid = el("div", "metric-grid");
+    grid.append(metric("排队耗时", fmt(waited)), metric("运行时长", runMs !== null ? fmt(runMs) : "未运行"));
+    const median = state.runtime?.byGpu[task.gpu_count];
+    if (task.status === "COMPLETED" && runMs !== null && median && median.samples > 1) {
+      const diff = runMs - median.ms;
+      grid.append(
+        metric(
+          `同规格中位数（${median.samples} 个）`,
+          `${fmt(median.ms)}，本任务${diff >= 0 ? "慢" : "快"} ${fmt(Math.abs(diff))}`
+        )
+      );
+    }
+    section.append(grid);
+    if (task.status === "CANCELED") {
+      section.append(
+        el("p", "insight-note", task.started_at ? "任务运行期间被取消，占用的 GPU 已释放并触发重新调度。" : "任务在排队期间被取消，从未占用 GPU。")
+      );
+    }
+  }
+  return section;
+}
+
+function buildHistorySection(task) {
+  const section = el("section", "detail-section");
+  section.append(el("h4", "", "本会话观测记录"));
+  const entries = state.taskHistory.get(task.id) || [];
+  if (!entries.length) {
+    section.append(el("p", "panel-caption", "本页面打开后尚未观测到该任务的状态变化。"));
+    return section;
+  }
+  const list = el("ol", "history-list");
+  for (const entry of entries) {
+    const li = el("li", `history-item status-${entry.status}`);
+    li.append(el("span", "history-time", entry.time), el("span", "history-text", entry.text));
+    list.append(li);
+  }
+  section.append(list);
+  return section;
+}
+
+function updateDetailNav() {
+  const ids = state.visibleTaskIds;
+  const idx = ids.indexOf(state.activeDetailTaskId);
+  els.detailPrev.disabled = idx <= 0;
+  els.detailNext.disabled = idx === -1 || idx >= ids.length - 1;
+  const position = idx >= 0 ? `（列表第 ${idx + 1} / ${ids.length} 个）` : "（不在当前筛选结果中）";
+  els.detailPrev.title = `上一个任务（←）${position}`;
+  els.detailNext.title = `下一个任务（→）${position}`;
+}
+
 function renderTaskDetailContent(task) {
   els.detailTitle.textContent = `任务 #${task.id} · ${task.name}`;
+  els.detailLiveTag.textContent = state.detailSyncing ? "同步中…" : "实时跟随";
+  els.detailLiveTag.classList.toggle("is-syncing", state.detailSyncing);
 
+  const summary = el("div", "detail-summary");
+  summary.append(statusPill(task.status), gpuBadge(task.gpu_count));
+  if (task.node_id) summary.append(el("span", "node-pill", task.node_id));
+
+  const fieldsSection = el("section", "detail-section");
+  fieldsSection.append(el("h4", "", "原始记录"));
   const dl = el("dl", "detail-dl");
   const fields = [
     ["任务 ID", `#${task.id}`],
@@ -1072,23 +2323,25 @@ function renderTaskDetailContent(task) {
     ["启动时间", formatFullDateTime(task.started_at)],
     ["结束时间", formatFullDateTime(task.finished_at)],
   ];
-
   for (const [label, value] of fields) {
     dl.append(el("dt", "", label), el("dd", "", value));
   }
-  els.detailBody.replaceChildren(dl);
+  fieldsSection.append(dl);
 
-  // Primary valid actions
+  els.detailBody.replaceChildren(summary, buildLifecycle(task), buildInsight(task), fieldsSection, buildHistorySection(task));
+
   const primaryNodes = [];
   if (task.status === "RUNNING") {
     const btn = el("button", "btn btn-sm btn-complete", "完成任务");
     btn.type = "button";
+    btn.disabled = state.pendingTaskIds.has(task.id);
     btn.addEventListener("click", () => performTaskAction(task, "complete", { fromDialog: true }));
     primaryNodes.push(btn);
   }
   if (task.status === "RUNNING" || task.status === "QUEUED") {
     const btn = el("button", "btn btn-sm btn-danger-outline", "取消任务");
     btn.type = "button";
+    btn.disabled = state.pendingTaskIds.has(task.id);
     btn.addEventListener("click", () => performTaskAction(task, "cancel", { fromDialog: true }));
     primaryNodes.push(btn);
   }
@@ -1097,40 +2350,77 @@ function renderTaskDetailContent(task) {
   // Debug API verification actions (allows testing 200 idempotent retry and 409 conflict directly)
   const debugComplete = el("button", "btn btn-sm btn-secondary", "POST /complete");
   debugComplete.type = "button";
-  debugComplete.addEventListener("click", () =>
-    performTaskAction(task, "complete", { fromDialog: true })
-  );
-
+  debugComplete.addEventListener("click", () => performTaskAction(task, "complete", { fromDialog: true }));
   const debugCancel = el("button", "btn btn-sm btn-secondary", "POST /cancel");
   debugCancel.type = "button";
-  debugCancel.addEventListener("click", () =>
-    performTaskAction(task, "cancel", { fromDialog: true })
-  );
+  debugCancel.addEventListener("click", () => performTaskAction(task, "cancel", { fromDialog: true }));
   els.detailDebugActions.replaceChildren(debugComplete, debugCancel);
+
+  updateDetailNav();
+  for (const row of els.tasksBody.querySelectorAll("tr.is-active")) row.classList.remove("is-active");
+  els.tasksBody.querySelector(`tr[data-task-id="${task.id}"]`)?.classList.add("is-active");
 }
 
 async function openTaskDetail(taskId) {
   state.activeDetailTaskId = taskId;
   clearDetailFeedback();
-  els.detailTitle.textContent = `任务 #${taskId}`;
-  els.detailBody.replaceChildren(el("p", "panel-caption", "正在从 /api/tasks/{id} 获取最新状态…"));
-  els.detailPrimaryActions.replaceChildren();
-  els.detailDebugActions.replaceChildren();
+  setDetailHash(taskId);
+
+  const cached = state.taskMap.get(taskId);
+  state.detailSyncing = true;
+  if (cached) {
+    renderTaskDetailContent(cached); // instant render from the latest snapshot
+  } else {
+    els.detailTitle.textContent = `任务 #${taskId}`;
+    els.detailBody.replaceChildren(el("p", "panel-caption", "正在从 /api/tasks/{id} 获取最新状态…"));
+    els.detailPrimaryActions.replaceChildren();
+    els.detailDebugActions.replaceChildren();
+  }
 
   if (!els.detailDialog.open && typeof els.detailDialog.showModal === "function") {
     els.detailDialog.showModal();
   }
 
   try {
-    const { data: task } = await apiRequest(`/api/tasks/${taskId}`);
+    const { data: task } = await apiRequest(`/api/tasks/${taskId}`, { cache: "no-store" });
     if (state.activeDetailTaskId !== taskId) return;
+    state.detailSyncing = false;
+    // Prefer the authoritative single-task response, keep the snapshot map consistent.
+    if (state.overview && cached && JSON.stringify(cached) !== JSON.stringify(task)) {
+      refreshOverview({ source: "poll" });
+    }
     renderTaskDetailContent(task);
   } catch (error) {
     if (state.activeDetailTaskId !== taskId) return;
-    els.detailBody.replaceChildren();
+    state.detailSyncing = false;
+    if (!cached) els.detailBody.replaceChildren();
+    els.detailLiveTag.textContent = "同步失败";
     showDetailFeedback("error", error.message);
     pushEvent("error", "详情查询失败", `GET /api/tasks/${taskId} 失败：${error.message}`);
   }
+}
+
+function stepDetail(delta) {
+  const ids = state.visibleTaskIds;
+  const idx = ids.indexOf(state.activeDetailTaskId);
+  const next = ids[idx + delta];
+  if (idx !== -1 && next !== undefined) openTaskDetail(next);
+}
+
+function setDetailHash(taskId) {
+  try {
+    const url = taskId === null ? `${location.pathname}${location.search}` : `#task-${taskId}`;
+    history.replaceState(null, "", url);
+  } catch {
+    /* ignore (e.g. sandboxed iframe) */
+  }
+}
+
+function handleBootHash() {
+  if (state.bootHashHandled) return;
+  state.bootHashHandled = true;
+  const match = /^#task-(\d+)$/.exec(location.hash);
+  if (match) openTaskDetail(Number(match[1]));
 }
 
 /* -------------------- Event Wiring -------------------- */
@@ -1174,32 +2464,108 @@ for (const pill of els.quickPills) {
   });
 }
 
+function onFilterChange() {
+  savePrefs();
+  if (state.overview) renderTasks(state.overview);
+  else syncFilterControls();
+  if (els.detailDialog.open) updateDetailNav();
+}
+
 els.statusFilters.addEventListener("click", (event) => {
   const tab = event.target.closest(".filter-tab");
   if (!tab) return;
-  state.statusFilter = tab.dataset.status;
-  for (const btn of els.statusFilters.querySelectorAll(".filter-tab")) {
-    const active = btn === tab;
-    btn.classList.toggle("is-active", active);
-    btn.setAttribute("aria-selected", String(active));
-  }
-  if (state.overview) {
-    renderTasks(state.overview);
-  }
+  prefs.status = tab.dataset.status;
+  onFilterChange();
+});
+
+els.filterGpu.addEventListener("click", (event) => {
+  const chip = event.target.closest(".chip-btn");
+  if (!chip) return;
+  const gpu = Number(chip.dataset.gpu);
+  prefs.gpu = prefs.gpu.includes(gpu) ? prefs.gpu.filter((g) => g !== gpu) : [...prefs.gpu, gpu].sort();
+  onFilterChange();
+});
+
+els.filterNode.addEventListener("change", () => {
+  prefs.node = els.filterNode.value;
+  onFilterChange();
 });
 
 els.taskSearch.addEventListener("input", () => {
   state.searchQuery = els.taskSearch.value;
-  if (state.overview) {
-    renderTasks(state.overview);
-  }
+  onFilterChange();
 });
 
 els.taskSort.addEventListener("change", () => {
-  state.sortOrder = els.taskSort.value;
-  if (state.overview) {
-    renderTasks(state.overview);
+  const [key, dir] = els.taskSort.value.split("-");
+  if (SORT_LABELS[key]) {
+    prefs.sortKey = key;
+    prefs.sortDir = dir === "desc" ? "desc" : "asc";
   }
+  onFilterChange();
+});
+
+els.tasksHead.addEventListener("click", (event) => {
+  const btn = event.target.closest(".th-sort");
+  if (!btn) return;
+  const key = btn.dataset.sort;
+  if (prefs.sortKey === key) {
+    prefs.sortDir = prefs.sortDir === "asc" ? "desc" : "asc";
+  } else {
+    prefs.sortKey = key;
+    prefs.sortDir = DEFAULT_SORT_DIR[key] || "asc";
+  }
+  onFilterChange();
+});
+
+els.resetFilters.addEventListener("click", resetFilters);
+
+els.tasksBody.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest("tr[data-open-detail]");
+  if (!row || event.target !== row) return;
+  event.preventDefault();
+  openTaskDetail(Number(row.dataset.openDetail));
+});
+
+els.queueList.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const item = event.target.closest("li[data-open-detail]");
+  if (!item || event.target !== item) return;
+  event.preventDefault();
+  openTaskDetail(Number(item.dataset.openDetail));
+});
+
+// Delegated "open detail" for rows, GPU tiles, queue items, chips and timeline bars.
+document.addEventListener("click", (event) => {
+  const target = event.target.closest("[data-open-detail]");
+  if (!target) return;
+  const interactive = event.target.closest("button, a, input, select, label");
+  if (interactive && interactive !== target) return;
+  openTaskDetail(Number(target.dataset.openDetail));
+});
+
+// Cross-highlight the same task across tiles, timeline, queue and table.
+document.addEventListener("mouseover", (event) => {
+  const target = event.target.closest("[data-task-id]");
+  const id = target ? target.dataset.taskId : null;
+  if (id === state.hoverTaskId) return;
+  state.hoverTaskId = id;
+  applyHoverLink();
+});
+
+els.clusterViewSwitch.addEventListener("click", (event) => {
+  const btn = event.target.closest(".segmented-btn");
+  if (!btn) return;
+  prefs.clusterView = btn.dataset.view;
+  savePrefs();
+  applyClusterView();
+});
+
+els.defaultRuntime.addEventListener("change", () => {
+  prefs.defaultRuntimeMs = Number(els.defaultRuntime.value);
+  savePrefs();
+  renderAll();
 });
 
 els.refreshBtn.addEventListener("click", () => refreshOverview({ source: "manual" }));
@@ -1208,19 +2574,59 @@ els.retryRefreshBtn.addEventListener("click", () => refreshOverview({ source: "m
 els.autoPoll.addEventListener("change", () => {
   updateConnectionBadge();
   if (els.autoPoll.checked) {
+    state.failures = 0;
     refreshOverview({ source: "manual" });
-  } else if (state.pollTimer !== null) {
-    window.clearTimeout(state.pollTimer);
-    state.pollTimer = null;
+  } else {
+    scheduleNextPoll(); // clears timer and progress
   }
 });
 
+els.pollInterval.addEventListener("change", () => {
+  prefs.pollMs = Number(els.pollInterval.value);
+  savePrefs();
+  updateConnectionBadge();
+  scheduleNextPoll();
+});
+
 document.addEventListener("visibilitychange", () => {
+  updateConnectionBadge();
   if (!document.hidden && els.autoPoll.checked) {
-    refreshOverview({ source: "poll" });
-  } else if (document.hidden && state.pollTimer !== null) {
-    window.clearTimeout(state.pollTimer);
-    state.pollTimer = null;
+    refreshOverview({ source: "focus" });
+  } else {
+    scheduleNextPoll();
+  }
+});
+
+window.addEventListener("online", () => {
+  pushEvent("info", "网络恢复", "浏览器网络已恢复，立即重新同步");
+  refreshOverview({ source: "focus" });
+});
+
+window.addEventListener("focus", () => {
+  const stale = !state.lastSyncAt || Date.now() - state.lastSyncAt.getTime() > prefs.pollMs;
+  if (stale && els.autoPoll.checked) refreshOverview({ source: "focus" });
+});
+
+document.addEventListener("keydown", (event) => {
+  const tag = event.target.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target.isContentEditable;
+  if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
+
+  if (els.detailDialog.open) {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepDetail(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepDetail(1);
+    }
+    return;
+  }
+  if (event.key === "/") {
+    event.preventDefault();
+    els.taskSearch.focus();
+  } else if (event.key === "r" || event.key === "R") {
+    refreshOverview({ source: "manual" });
   }
 });
 
@@ -1229,27 +2635,42 @@ els.clearEventsBtn.addEventListener("click", () => {
   renderEventLog();
 });
 
-els.closeDetailBtn.addEventListener("click", () => {
-  els.detailDialog.close();
-});
+els.closeDetailBtn.addEventListener("click", () => els.detailDialog.close());
+els.detailPrev.addEventListener("click", () => stepDetail(-1));
+els.detailNext.addEventListener("click", () => stepDetail(1));
 
 els.detailDialog.addEventListener("close", () => {
   state.activeDetailTaskId = null;
+  setDetailHash(null);
+  for (const row of els.tasksBody.querySelectorAll("tr.is-active")) row.classList.remove("is-active");
 });
 
 els.detailDialog.addEventListener("click", (event) => {
-  if (event.target === els.detailDialog) {
-    els.detailDialog.close();
-  }
+  if (event.target === els.detailDialog) els.detailDialog.close();
 });
 
 els.refreshDetailBtn.addEventListener("click", () => {
-  if (state.activeDetailTaskId !== null) {
-    openTaskDetail(state.activeDetailTaskId);
-  }
+  if (state.activeDetailTaskId !== null) openTaskDetail(state.activeDetailTaskId);
 });
 
+if ("ResizeObserver" in window) {
+  let resizeFrame = null;
+  new ResizeObserver(() => {
+    if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null;
+      if (!els.timeline.hidden) renderTimeline();
+    });
+  }).observe(els.timeline);
+}
+
 /* -------------------- Boot -------------------- */
+els.pollInterval.value = String(prefs.pollMs);
+els.defaultRuntime.value = String(prefs.defaultRuntimeMs);
+syncFilterControls();
+applyClusterView();
 syncQuickPills();
 renderSubmitPreview();
+setupBroadcast();
+window.setInterval(tick, 1000);
 refreshOverview({ source: "initial" });
