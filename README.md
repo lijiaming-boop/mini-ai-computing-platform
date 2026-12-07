@@ -1,7 +1,19 @@
 # mini-ai-computing-platform
 Mini AI Computing Platform（迷你智算平台）— GPU 任务管理与调度平台，爱诗科技 7 天开放式项目
 
-## 本地运行
+## Kubernetes GPU 任务
+
+集群模式把每次提交转换为一个 `batch/v1` Job。页面和 API 继续接受任务名称和 1–4 张 GPU 的申请。默认负载运行 `nvidia-smi -L`，可在 Pod 日志中核对容器可见的设备。部署清单包含两个无状态 API 副本、ClusterIP Service 和访问 Job、Pod、Node 所需的 RBAC。[集群部署与验收步骤](docs/kubernetes.md) · [单卡 Job 示例](examples/kubernetes/gpu-job.yaml)
+
+在没有集群的开发机上，按下节安装依赖后即可编译、测试并启动本地模拟模式。Kubernetes 接口测试使用替代的 API 响应，覆盖真实客户端发出的 Job、GPU 声明、幂等重试、状态转换和资源统计。
+
+```bash
+python -m compileall -q app tests
+python -m pytest -q
+kubectl kustomize deploy/kubernetes
+```
+
+## 本地模拟运行
 
 在本分支的仓库根目录运行以下命令。已验证环境为 Windows、Python 3.12.4 和 SQLite 3.45.3。SQLite 随 Python 提供。
 
@@ -20,7 +32,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 如需独立演示库，可在启动前设置环境变量 `PLATFORM_DB_PATH`，相对路径以仓库根目录为基准。例如在 PowerShell 中执行 `$env:PLATFORM_DB_PATH = "data/demo.sqlite3"`，在 Bash 中执行 `export PLATFORM_DB_PATH=data/demo.sqlite3`。选用新文件可从空集群开始演示。重启时使用同一文件，服务会校验已保存的任务与节点占用，并按原任务 ID 接续队列。
 
-## 多副本运行
+## 模拟模式多副本运行
 
 为这个模拟集群准备一个 PostgreSQL 数据库，给应用账号授予目标 schema 的建表、建索引和读写权限。所有 API 副本使用同一主库、同一 schema 和相同的节点容量配置。在每个副本设置 `PLATFORM_DATABASE_URL` 后启动同一条 Uvicorn 命令。PowerShell 示例使用本机已配置认证的账号。
 
@@ -64,7 +76,7 @@ python -m pytest -q
 
 ### 已知限制
 
-当前交付模拟两台固定节点的六张 GPU，任务只能在单个节点上运行，结束时间由用户手动决定。队首放不下时，小任务可以先运行，持续到来的小任务可能延长大任务的等待时间。多副本可以并发提供查询，同一集群的分配和释放按事务串行提交。
+模拟模式有两台固定节点，共六张 GPU，任务在单个节点上运行，结束时间由用户手动决定。队首放不下时，小任务可以先运行，持续到来的小任务可能延长大任务的等待时间。多副本可以并发提供查询，同一模拟集群的分配和释放按事务串行提交。
 
 ### 项目文档
 

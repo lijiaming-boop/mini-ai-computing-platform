@@ -15,7 +15,7 @@
           <h1>Mini AI Computing Platform</h1>
           <span class="tag tag-brand">GPU 调度控制台</span>
         </div>
-        <p class="brand-subtitle">实时观测节点 GPU 槽位分配、Best Fit 调度队列、任务状态变更与异常拦截</p>
+        <p class="brand-subtitle">查看各节点的 GPU 分配与任务运行状态</p>
       </div>
 
       <div class="topbar-controls">
@@ -77,7 +77,7 @@
           <div class="panel-header">
             <div>
               <h2 id="cluster-heading">计算节点资源</h2>
-              <p class="panel-caption">Best Fit 调度：优先分配给放入后剩余 GPU 最少的节点（平局按节点名）</p>
+              <p class="panel-caption" id="scheduler-caption">正在读取节点资源…</p>
             </div>
             <span id="stale-pill" class="tag tag-warning" hidden>快照可能已过期</span>
           </div>
@@ -149,7 +149,7 @@
         <div class="panel-header tasks-header">
           <div>
             <h2 id="tasks-heading">任务列表与状态</h2>
-            <p class="panel-caption">展示所有持久化任务，运行中任务可完成或取消，排队任务可取消</p>
+            <p class="panel-caption">查看任务状态、节点与执行时间</p>
           </div>
 
           <div class="tasks-toolbar">
@@ -159,6 +159,8 @@
               <button type="button" class="filter-tab" data-status="QUEUED" role="tab" aria-selected="false">排队中 <span class="tab-count" data-count="QUEUED">0</span></button>
               <button type="button" class="filter-tab" data-status="COMPLETED" role="tab" aria-selected="false">已完成 <span class="tab-count" data-count="COMPLETED">0</span></button>
               <button type="button" class="filter-tab" data-status="CANCELED" role="tab" aria-selected="false">已取消 <span class="tab-count" data-count="CANCELED">0</span></button>
+              <button type="button" class="filter-tab" data-status="FAILED" role="tab" aria-selected="false" hidden>失败 <span class="tab-count" data-count="FAILED">0</span></button>
+              <button type="button" class="filter-tab" data-status="CANCELING" role="tab" aria-selected="false" hidden>取消中 <span class="tab-count" data-count="CANCELING">0</span></button>
             </div>
 
             <div class="search-sort-group">
@@ -170,8 +172,8 @@
                 aria-label="搜索任务"
               >
               <select id="task-sort" class="sort-select" aria-label="排序方式">
-                <option value="id-asc">入队顺序 (ID ↑)</option>
-                <option value="id-desc">最新提交 (ID ↓)</option>
+                <option value="id-asc">最早提交</option>
+                <option value="id-desc">最新提交</option>
               </select>
             </div>
           </div>

@@ -15,6 +15,8 @@ const STATUS_LABELS = {
   QUEUED: "排队中",
   COMPLETED: "已完成",
   CANCELED: "已取消",
+  CANCELING: "取消中",
+  FAILED: "失败",
 };
 
 const els = {
@@ -101,6 +103,10 @@ class ApiError extends Error {
   }
 }
 
+function inCluster() {
+  return state.overview?.backend === "kubernetes";
+}
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -142,7 +148,7 @@ function describeValidationError(error, submittedRawGpu) {
   if (field === "gpu_count") {
     const trimmed = String(submittedRawGpu ?? "").trim();
     if (/^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) > 4) {
-      return `GPU 数量必须是 1–4 之间的整数（申请 ${trimmed} 卡超过单节点最大容量 4 卡）。`;
+      return `GPU 数量必须是 1–4 之间的整数（本次申请 ${trimmed} 卡）。`;
     }
     return "GPU 数量必须是 1–4 之间的整数（不接受空值、0、负数、小数或非整数）。";
   }
@@ -384,7 +390,7 @@ function renderSubmitPreview() {
     box.classList.add("is-invalid");
     box.textContent =
       count > 4
-        ? `申请 ${count} 卡超过单节点上限（最大 4 卡）：即使空集群也无法调度，提交后后端将返回 HTTP 422 并拒绝创建。`
+        ? `单个任务最多申请 4 卡，本次申请 ${count} 卡。`
         : `申请 ${count} 卡不合法（须为 1–4 整数）：提交后后端将返回 HTTP 422 并拒绝创建。`;
     return;
   }
@@ -395,6 +401,10 @@ function renderSubmitPreview() {
   }
 
   const nodes = state.overview.nodes;
+  if (inCluster()) {
+    box.textContent = `Job 将在一个 Pod 中申请 ${count} 张 GPU，节点由 Kubernetes 调度器选择。`;
+    return;
+  }
   const totalFree = nodes.reduce((sum, n) => sum + n.free, 0);
   const maxSingleFree = nodes.reduce((max, n) => Math.max(max, n.free), 0);
   const fit = bestFitPreviewNode(nodes, count);
@@ -421,13 +431,15 @@ function renderKpis(overview) {
   const utilPct = totalCap > 0 ? Math.round((totalUsed / totalCap) * 100) : 0;
 
   els.kpiClusterGpu.textContent = `${totalUsed} / ${totalCap} 卡`;
-  els.kpiClusterMeta.textContent = `集群总空闲 ${totalFree} 卡 · 利用率 ${utilPct}%`;
+  els.kpiClusterMeta.textContent = `集群总空闲 ${totalFree} 卡 · 分配率 ${utilPct}%`;
 
   els.kpiMaxSingle.textContent = `${maxSingleFree} 卡`;
   const isFragmented = totalFree > 0 && maxSingleFree < totalFree;
   els.kpiSingleNodeCard.classList.toggle("is-fragmented", isFragmented);
 
-  if (totalFree === 0) {
+  if (inCluster()) {
+    els.kpiMaxSingleMeta.textContent = "按已绑定 Pod 的 GPU 申请量统计，实际调度还取决于节点状态和约束";
+  } else if (totalFree === 0) {
     els.kpiMaxSingleMeta.textContent = "所有节点已满载，新提交合法任务将进入排队";
   } else if (isFragmented) {
     els.kpiMaxSingleMeta.textContent = `集群共空 ${totalFree} 卡，但跨节点不可合并，单任务最多立即跑 ${maxSingleFree} 卡`;
@@ -441,7 +453,10 @@ function renderKpis(overview) {
   const canceled = tasks.filter((t) => t.status === "CANCELED");
 
   els.kpiActiveTasks.textContent = `${running.length} 运行 · ${queued.length} 排队`;
-  if (queued.length > 0) {
+  if (inCluster()) {
+    const canceling = tasks.filter((t) => t.status === "CANCELING").length;
+    els.kpiActiveMeta.textContent = `Kubernetes Job · ${canceling} 个任务正在取消`;
+  } else if (queued.length > 0) {
     const head = queued[0];
     els.kpiActiveMeta.textContent = `队首任务 #${head.id}「${head.name}」需 ${head.gpu_count} 卡`;
   } else {
@@ -449,6 +464,9 @@ function renderKpis(overview) {
   }
 
   els.kpiTerminalTasks.textContent = `${completed.length} 完成 · ${canceled.length} 取消`;
+  if (inCluster()) {
+    els.kpiTerminalTasks.textContent += ` · ${tasks.filter((t) => t.status === "FAILED").length} 失败`;
+  }
   els.kpiTerminalMeta.textContent = `共记录 ${tasks.length} 个任务`;
 }
 
@@ -493,7 +511,30 @@ function buildNodeCard(node, runningTasksOnNode) {
   fill.style.width = `${pct}%`;
   track.append(fill);
 
-  // Per-GPU slot grid derived strictly from backend node capacity & running tasks
+  card.append(top, metrics, track);
+  if (!inCluster()) card.append(buildSimulatedSlots(node, runningTasksOnNode));
+
+  const runningList = el("div", "node-running-list");
+  if (runningTasksOnNode.length) {
+    runningList.append(el("span", "", "平台运行中任务："));
+    for (const task of runningTasksOnNode) {
+      const chip = el("button", "task-chip");
+      chip.type = "button";
+      chip.append(
+        el("code", "", `#${task.id}`),
+        document.createTextNode(`${task.name} (${task.gpu_count}卡)`)
+      );
+      chip.addEventListener("click", () => openTaskDetail(task.id));
+      runningList.append(chip);
+    }
+  } else {
+    runningList.textContent = "当前无平台任务运行";
+  }
+  card.append(runningList);
+  return card;
+}
+
+function buildSimulatedSlots(node, runningTasksOnNode) {
   const slotsGrid = el("div", "gpu-slots");
   const slotAssignments = [];
   for (const task of runningTasksOnNode) {
@@ -528,25 +569,7 @@ function buildNodeCard(node, runningTasksOnNode) {
     }
   }
 
-  const runningList = el("div", "node-running-list");
-  if (runningTasksOnNode.length) {
-    runningList.append(el("span", "", "当前承载："));
-    for (const task of runningTasksOnNode) {
-      const chip = el("button", "task-chip");
-      chip.type = "button";
-      chip.append(
-        el("code", "", `#${task.id}`),
-        document.createTextNode(`${task.name} (${task.gpu_count}卡)`)
-      );
-      chip.addEventListener("click", () => openTaskDetail(task.id));
-      runningList.append(chip);
-    }
-  } else {
-    runningList.textContent = "当前无运行中任务";
-  }
-
-  card.append(top, metrics, track, slotsGrid, runningList);
-  return card;
+  return slotsGrid;
 }
 
 function renderNodes(overview) {
@@ -558,6 +581,9 @@ function renderNodes(overview) {
     return buildNodeCard(node, running);
   });
   els.nodesContainer.replaceChildren(...cards);
+  if (inCluster() && cards.length === 0) {
+    els.nodesContainer.append(el("p", "panel-caption", "集群节点尚未上报可分配的 NVIDIA GPU。"));
+  }
 }
 
 /* -------------------- Task Table Rendering -------------------- */
@@ -568,6 +594,8 @@ function updateFilterCounts(tasks) {
     QUEUED: 0,
     COMPLETED: 0,
     CANCELED: 0,
+    FAILED: 0,
+    CANCELING: 0,
   };
   for (const task of tasks) {
     if (counts[task.status] !== undefined) {
@@ -608,7 +636,9 @@ function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
   const statusText = `${task.status} · ${STATUS_LABELS[task.status] || task.status}`;
   statusCell.append(el("span", `status-pill status-${task.status}`, statusText));
 
-  if (task.status === "QUEUED") {
+  if (task.job_name && task.message) {
+    statusCell.append(el("span", "status-reason", task.message));
+  } else if (!task.job_name && task.status === "QUEUED") {
     const reason = el("span", "status-reason");
     const rank = queueRankMap.get(task.id);
     if (rank !== undefined) {
@@ -644,7 +674,7 @@ function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
     timeCell.append(startedLine);
   }
   if (task.finished_at) {
-    const label = task.status === "CANCELED" ? "取消" : "完成";
+    const label = STATUS_LABELS[task.status] || "结束";
     const finishedLine = el("span", "", `${label} ${formatTimestamp(task.finished_at)}`);
     finishedLine.title = `结束时间：${formatFullDateTime(task.finished_at)}`;
     timeCell.append(finishedLine);
@@ -656,7 +686,7 @@ function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
   const group = el("div", "actions-group");
   const isPending = state.pendingTaskIds.has(task.id);
 
-  if (task.status === "RUNNING") {
+  if (!task.job_name && task.status === "RUNNING") {
     const completeBtn = el("button", "btn btn-sm btn-complete", "完成");
     completeBtn.type = "button";
     completeBtn.disabled = isPending;
@@ -696,9 +726,10 @@ function renderTasks(overview) {
 
   if (queuedOrdered.length > 0) {
     els.queueNotice.hidden = false;
-    els.queueNotice.textContent =
-      `当前有 ${queuedOrdered.length} 个任务处于排队状态：${QUEUED_REASON} ` +
-      `集群总空闲 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡；任一运行中任务释放资源后，系统将按入队 ID 顺序自动扫描并补位。`;
+    els.queueNotice.textContent = inCluster()
+      ? `${queuedOrdered.length} 个 Job 正在等待调度、容器启动或执行结果。详情显示最新的集群状态。`
+      : `当前有 ${queuedOrdered.length} 个任务处于排队状态：${QUEUED_REASON} ` +
+        `集群总空闲 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡；任一运行中任务释放资源后，系统将按入队 ID 顺序自动扫描并补位。`;
   } else {
     els.queueNotice.hidden = true;
   }
@@ -718,9 +749,10 @@ function renderTasks(overview) {
     );
   });
 
-  visible = visible.slice().sort((a, b) =>
-    state.sortOrder === "id-desc" ? b.id - a.id : a.id - b.id
-  );
+  visible = visible.slice().sort((a, b) => {
+    const order = a.created_at.localeCompare(b.created_at) || a.id - b.id;
+    return state.sortOrder === "id-desc" ? -order : order;
+  });
 
   if (!visible.length) {
     const emptyRow = el("tr", "empty-row");
@@ -744,6 +776,12 @@ function renderTasks(overview) {
 }
 
 function renderOverview(overview) {
+  document.querySelector("#scheduler-caption").textContent = inCluster()
+    ? "Kubernetes 根据 Pod 的申请量分配 GPU。已用量包含所有命名空间。"
+    : "Best Fit 优先选择分配后剩余 GPU 最少的节点。";
+  for (const status of ["FAILED", "CANCELING"]) {
+    els.statusFilters.querySelector(`[data-status="${status}"]`).hidden = !inCluster();
+  }
   renderKpis(overview);
   renderNodes(overview);
   renderTasks(overview);
@@ -958,12 +996,12 @@ async function handleSubmit(event) {
       showFeedback(
         "warning",
         `HTTP ${status} · 任务 #${task.id}「${task.name}」已受理并排队（QUEUED）`,
-        `${QUEUED_REASON} 当前未占用 GPU，无需重复提交；待单节点空闲达到 ${task.gpu_count} 卡后将自动运行。`
+        task.message || QUEUED_REASON
       );
       pushEvent(
         "warning",
         "已排队",
-        `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ 资源不足进入 QUEUED`
+        `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ QUEUED`
       );
     } else {
       showFeedback("success", `任务 #${task.id} 已受理，当前状态为 ${task.status}。`);
@@ -1015,11 +1053,15 @@ async function performTaskAction(task, action, { fromDialog = false } = {}) {
       : "";
 
     const isIdempotent = task.status === updated.status;
-    const title = isIdempotent
+    const title = updated.job_name
+      ? `任务 #${updated.id} · ${STATUS_LABELS[updated.status]}`
+      : isIdempotent
       ? `HTTP ${status} · 任务 #${updated.id} 已处于 ${updated.status}（幂等返回原记录）`
       : `HTTP ${status} · 任务 #${updated.id}「${updated.name}」已${actionLabel}（${updated.status}）`;
 
-    const detail = backfillSummary
+    const detail = updated.job_name
+      ? (updated.message || "")
+      : backfillSummary
       ? `${backfillSummary}。节点余量已实时更新。`
       : isIdempotent
       ? "原终态与时间戳保持不变，未重复释放其他任务的 GPU。"
@@ -1080,11 +1122,13 @@ function renderTaskDetailContent(task) {
     ["任务名称", task.name],
     ["申请 GPU", `${task.gpu_count} 张整卡`],
     ["当前状态", `${task.status} (${STATUS_LABELS[task.status] || task.status})`],
-    ["分配节点", task.node_id ?? "—（未占用节点）"],
+    ["分配节点", task.node_id ?? "—"],
     ["创建时间", formatFullDateTime(task.created_at)],
     ["启动时间", formatFullDateTime(task.started_at)],
     ["结束时间", formatFullDateTime(task.finished_at)],
   ];
+  if (task.job_name) fields.push(["Job", task.job_name]);
+  if (task.message) fields.push(["集群状态", task.message]);
 
   for (const [label, value] of fields) {
     dl.append(el("dt", "", label), el("dd", "", value));
@@ -1093,7 +1137,7 @@ function renderTaskDetailContent(task) {
 
   // Primary valid actions
   const primaryNodes = [];
-  if (task.status === "RUNNING") {
+  if (!task.job_name && task.status === "RUNNING") {
     const btn = el("button", "btn btn-sm btn-complete", "完成任务");
     btn.type = "button";
     btn.addEventListener("click", () => performTaskAction(task, "complete", { fromDialog: true }));
@@ -1106,6 +1150,7 @@ function renderTaskDetailContent(task) {
     primaryNodes.push(btn);
   }
   els.detailPrimaryActions.replaceChildren(...primaryNodes);
+  document.querySelector(".debug-api-panel").hidden = Boolean(task.job_name);
 
   // Debug API verification actions (allows testing 200 idempotent retry and 409 conflict directly)
   const debugComplete = el("button", "btn btn-sm btn-secondary", "POST /complete");

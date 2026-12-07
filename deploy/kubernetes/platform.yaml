@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mini-ai-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: mini-ai-api
+  template:
+    metadata:
+      labels:
+        app: mini-ai-api
+    spec:
+      serviceAccountName: mini-ai-api
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: mini-ai-platform:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: PLATFORM_BACKEND
+              value: kubernetes
+            - name: PLATFORM_JOB_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PLATFORM_JOB_IMAGE
+              value: nvidia/cuda:12.4.1-base-ubuntu22.04
+            - name: PLATFORM_JOB_COMMAND
+              value: '["nvidia-smi","-L"]'
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mini-ai-api
+spec:
+  selector:
+    app: mini-ai-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -9,6 +9,8 @@ class TaskStatus(StrEnum):
     RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
     CANCELED = "CANCELED"
+    CANCELING = "CANCELING"
+    FAILED = "FAILED"
 
 
 class TaskCreate(BaseModel):
@@ -35,3 +37,13 @@ class Node(BaseModel):
 class Overview(BaseModel):
     tasks: list[Task]
     nodes: list[Node]
+
+
+class ClusterTask(Task):
+    job_name: str
+    message: str | None
+
+
+class ClusterOverview(Overview):
+    backend: Literal["kubernetes"]
+    tasks: list[ClusterTask]
