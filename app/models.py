@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -11,6 +11,8 @@ class TaskStatus(StrEnum):
     RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
     CANCELED = "CANCELED"
+    CANCELING = "CANCELING"
+    FAILED = "FAILED"
 
 
 class TaskCreate(BaseModel):
@@ -18,14 +20,17 @@ class TaskCreate(BaseModel):
     gpu_count: Annotated[int, Field(strict=True, ge=1, le=4)]
 
 
-class Task(TaskCreate):
+class TaskRecord(TaskCreate):
     id: int
     status: TaskStatus
     node_id: str | None
-    gpu_ids: list[int]
     created_at: str
     started_at: str | None
     finished_at: str | None
+
+
+class Task(TaskRecord):
+    gpu_ids: list[int]
 
 
 class Node(BaseModel):
@@ -33,10 +38,24 @@ class Node(BaseModel):
     capacity: int
     used: int
     free: int
+
+
+class SimulationNode(Node):
     available_to_new: int
 
 
 class Overview(BaseModel):
     scheduling_policy: SchedulingPolicy
     tasks: list[Task]
+    nodes: list[SimulationNode]
+
+
+class ClusterTask(TaskRecord):
+    job_name: str
+    message: str | None
+
+
+class ClusterOverview(BaseModel):
+    backend: Literal["kubernetes"]
+    tasks: list[ClusterTask]
     nodes: list[Node]

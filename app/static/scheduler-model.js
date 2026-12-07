@@ -5,7 +5,7 @@
  * long a task will run (tasks are finished manually). Everything here is a
  * client-side estimate derived from the snapshot:
  *   - runtime model: median runtime of COMPLETED tasks, per GPU count
- *   - event-driven replay of the backend Best Fit policy to predict when each
+ *   - event-driven replay of the configured scheduling policy to predict when each
  *     queued task starts, on which node and on which GPU slots
  *   - structured explanation of why a queued task cannot be placed right now
  *   - task list filtering / sorting
@@ -25,7 +25,7 @@
   const MIN_RUNTIME_MS = 1000;
   const OVERDUE_EXTRA_RATIO = 0.2;
   const OVERDUE_EXTRA_MIN_MS = 30 * 1000;
-  const STATUS_ORDER = { RUNNING: 0, QUEUED: 1, COMPLETED: 2, CANCELED: 3 };
+  const STATUS_ORDER = { RUNNING: 0, QUEUED: 1, CANCELING: 2, COMPLETED: 3, FAILED: 4, CANCELED: 5 };
 
   function toMs(iso) {
     if (!iso) return null;
@@ -98,8 +98,7 @@
 
   /**
    * Keep each running task on the GPU slot indices it had in the previous
-   * snapshot so the visual grid does not reshuffle when neighbours finish.
-   * The backend does not track slot indices; this is purely presentational.
+   * snapshot when the server does not supply slot IDs.
    */
   function assignStickySlots(prevLayout, nodes, tasks) {
     const layout = {};
@@ -112,10 +111,15 @@
       const slots = new Array(node.capacity).fill(null);
       const placed = new Map();
 
+      for (const task of running) {
+        if (!task.gpu_ids?.length) continue;
+        for (const id of task.gpu_ids) slots[id] = task.id;
+        placed.set(task.id, task.gpu_ids.length);
+      }
       for (let i = 0; i < node.capacity; i += 1) {
         const id = prev[i];
         const task = id === null || id === undefined ? null : byId.get(id);
-        if (!task) continue;
+        if (slots[i] !== null || !task || task.gpu_ids?.length) continue;
         const count = placed.get(id) || 0;
         if (count < task.gpu_count) {
           slots[i] = id;
@@ -137,13 +141,31 @@
     return layout;
   }
 
-  /**
-   * Replay the backend policy forward in time:
-   * every time a (predicted) running task ends, scan QUEUED tasks in ID order
-   * and place each one that fits with Best Fit — exactly what the service does
-   * on /complete or /cancel.
-   */
-  function simulateSchedule({ tasks, nodes, now, runtime, slotLayout = null, extraTasks = [] }) {
+  function chooseGpuSlots(available, count) {
+    const runs = [];
+    for (const id of available) {
+      if (runs.at(-1)?.at(-1) !== id - 1) runs.push([]);
+      runs.at(-1).push(id);
+    }
+    const result = [];
+    while (result.length < count) {
+      const needed = count - result.length;
+      const fit = runs.reduce((best, run) => (
+        run.length >= needed && (!best || run.length < best.length) ? run : best
+      ), null);
+      if (fit) {
+        result.push(...fit.slice(0, needed));
+        break;
+      }
+      const longest = runs.reduce((best, run) => run.length > best.length ? run : best);
+      result.push(...longest);
+      runs.splice(runs.indexOf(longest), 1);
+    }
+    return result.sort((a, b) => a - b);
+  }
+
+  /** Replay the queue at each projected GPU release using the configured policy. */
+  function simulateSchedule({ tasks, nodes, now, runtime, slotLayout = null, extraTasks = [], policy = "greedy_backfill" }) {
     const nodeState = new Map();
     for (const node of nodes) {
       nodeState.set(node.node_id, {
@@ -231,32 +253,41 @@
     let t = now;
     let triggers = [];
     let guard = 0;
+    const reservationTargets = nodes.slice().sort((a, b) =>
+      a.capacity - b.capacity || (a.node_id < b.node_id ? -1 : 1)
+    );
 
     while (pending.length && guard < 10000) {
       guard += 1;
-      const free = {};
+      const available = {};
       for (const [id, ns] of nodeState) {
-        free[id] = ns.slots.filter((s) => s.busyUntil <= t).length;
+        available[id] = ns.slots.flatMap((slot, index) => slot.busyUntil <= t ? [index] : []);
       }
 
       const still = [];
-      for (const task of pending) {
+      let reserved = false;
+      for (const [index, task] of pending.entries()) {
+        const free = Object.fromEntries(Object.entries(available).map(([id, slots]) => [id, slots.length]));
         const fit = bestFitNode(free, task.gpu_count);
         if (!fit) {
+          if (policy === "fifo") {
+            still.push(...pending.slice(index));
+            break;
+          }
           still.push(task);
+          if (policy === "fair_backfill" && !reserved) {
+            const target = reservationTargets.find((node) => node.capacity >= task.gpu_count);
+            available[target.node_id] = available[target.node_id].filter((id) => id >= task.gpu_count);
+            reserved = true;
+          }
           continue;
         }
-        free[fit.node] = fit.left;
         const info = queued.get(task.id);
         const end = t + info.estimate.ms;
         const ns = nodeState.get(fit.node);
-        const slotIdx = [];
-        for (let i = 0; i < ns.slots.length && slotIdx.length < task.gpu_count; i += 1) {
-          if (ns.slots[i].busyUntil <= t) {
-            ns.slots[i] = { busyUntil: end, taskId: task.id };
-            slotIdx.push(i);
-          }
-        }
+        const slotIdx = chooseGpuSlots(available[fit.node], task.gpu_count);
+        available[fit.node] = available[fit.node].filter((id) => !slotIdx.includes(id));
+        for (const id of slotIdx) ns.slots[id] = { busyUntil: end, taskId: task.id };
         Object.assign(info, {
           estStart: t,
           estWait: t - now,
@@ -294,7 +325,7 @@
   }
 
   /** Structured explanation of why a QUEUED task is still waiting. */
-  function explainQueued(task, nodes, tasks) {
+  function explainQueued(task, nodes, tasks, policy = "greedy_backfill") {
     const need = task.gpu_count;
     const totalFree = sum(nodes.map((n) => n.free));
     const maxFree = nodes.reduce((m, n) => Math.max(m, n.free), 0);
@@ -310,7 +341,11 @@
       code = "EXCEEDS_CAPACITY";
       label = "超出容量";
       headline = `申请 ${need} 卡超过任一节点的总容量（最大 ${maxCapacity} 卡），无法被调度。`;
-    } else if (totalFree >= need) {
+    } else if (maxFree >= need && ahead.length && policy !== "greedy_backfill") {
+      code = "RESERVED";
+      label = "队列策略";
+      headline = policy === "fifo" ? "严格 FIFO 优先等待队首启动。" : "空闲 GPU 中有为前序任务保留的卡。";
+    } else if (totalFree >= need && maxFree < need) {
       code = "FRAGMENTED";
       label = "资源碎片";
       headline =
@@ -342,7 +377,7 @@
         : "";
       details.push({
         kind: "node",
-        text: `最接近满足的节点 ${closest.node.node_id}：容量 ${closest.node.capacity}、空闲 ${closest.node.free}，还需释放 ${closest.deficit} 卡${occupants}。`,
+        text: `节点 ${closest.node.node_id}：容量 ${closest.node.capacity}、空闲 ${closest.node.free} 卡${occupants}。`,
       });
     }
     if (ahead.length) {
@@ -356,10 +391,12 @@
         text: `已位于队首：下次资源释放后，只要某个节点空闲达到 ${need} 卡就会最先调度。`,
       });
     }
-    if (behindSmaller.length) {
+    if (behindSmaller.length && policy !== "fifo") {
       details.push({
         kind: "backfill",
-        text: `后方有 ${behindSmaller.length} 个更小的任务。Best Fit 允许放得下的小任务先运行（回填），可能推迟本任务。`,
+        text: policy === "fair_backfill"
+          ? `后方有 ${behindSmaller.length} 个更小的任务，可使用未被保留的空闲 GPU。`
+          : `后方有 ${behindSmaller.length} 个更小的任务，贪心回填可能推迟本任务。`,
       });
     }
 

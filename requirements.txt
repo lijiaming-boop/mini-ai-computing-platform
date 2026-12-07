@@ -5,3 +5,5 @@ starlette==0.52.1
 anyio==4.12.1
 httpx==0.28.1
 pytest==8.4.2
+psycopg[binary]==3.3.9
+kubernetes==35.0.0

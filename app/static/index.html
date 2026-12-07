@@ -88,7 +88,7 @@
         <div class="panel-header">
           <div>
             <h2 id="cluster-heading">GPU 集群实时视图</h2>
-            <p class="panel-caption">每个方块代表一张 GPU，同色方块属于同一任务。悬停可联动高亮，点击查看任务详情。</p>
+            <p id="scheduler-caption" class="panel-caption">正在读取调度策略…</p>
           </div>
           <div class="panel-header-actions">
             <span id="stale-pill" class="tag tag-warning" hidden>快照可能已过期</span>
@@ -134,8 +134,8 @@
         <section class="panel panel-queue" aria-labelledby="queue-heading">
           <div class="panel-header">
             <div>
-              <h2 id="queue-heading">等待队列 · 排队原因与预估等待</h2>
-              <p class="panel-caption">按入队 ID 顺序排列。预估时间按 Best Fit 策略推演，仅供参考：任务何时结束由用户手动决定。</p>
+              <h2 id="queue-heading">等待队列</h2>
+              <p id="queue-caption" class="panel-caption">按入队顺序展示排队原因和预估等待。</p>
             </div>
             <label class="inline-setting" title="没有已完成任务可参考时，假设每个任务的运行时长">
               <span>无样本时假设运行</span>
@@ -231,6 +231,8 @@
               <button type="button" class="filter-tab" data-status="QUEUED" role="tab" aria-selected="false">排队中 <span class="tab-count" data-count="QUEUED">0</span></button>
               <button type="button" class="filter-tab" data-status="COMPLETED" role="tab" aria-selected="false">已完成 <span class="tab-count" data-count="COMPLETED">0</span></button>
               <button type="button" class="filter-tab" data-status="CANCELED" role="tab" aria-selected="false">已取消 <span class="tab-count" data-count="CANCELED">0</span></button>
+              <button type="button" class="filter-tab" data-status="FAILED" role="tab" aria-selected="false" hidden>失败 <span class="tab-count" data-count="FAILED">0</span></button>
+              <button type="button" class="filter-tab" data-status="CANCELING" role="tab" aria-selected="false" hidden>取消中 <span class="tab-count" data-count="CANCELING">0</span></button>
             </div>
 
             <div class="search-sort-group">
@@ -242,8 +244,10 @@
                 aria-label="搜索任务"
               >
               <select id="task-sort" class="sort-select" aria-label="排序方式">
-                <option value="id-asc">入队顺序 (ID ↑)</option>
-                <option value="id-desc">最新提交 (ID ↓)</option>
+                <option value="id-asc">任务 ID（升序）</option>
+                <option value="id-desc">任务 ID（降序）</option>
+                <option value="created-asc" hidden>最早提交</option>
+                <option value="created-desc" hidden>最新提交</option>
                 <option value="status-asc">状态（运行 → 排队 → 结束）</option>
                 <option value="eta-asc">预计等待（短 → 长）</option>
                 <option value="waited-desc">已等待时长（长 → 短）</option>

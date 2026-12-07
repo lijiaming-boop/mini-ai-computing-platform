@@ -864,6 +864,10 @@ select:focus-visible {
   gap: 5px;
 }
 
+.filter-tab[hidden] {
+  display: none;
+}
+
 .filter-tab:hover {
   color: var(--text-primary);
 }
@@ -1036,10 +1040,17 @@ select:focus-visible {
   border-color: var(--completed-border);
 }
 
+.status-pill.status-CANCELING,
 .status-pill.status-CANCELED {
   background: var(--canceled-bg);
   color: var(--canceled-fg);
   border-color: var(--canceled-border);
+}
+
+.status-pill.status-FAILED {
+  color: #991b1b;
+  background: #fef2f2;
+  border-color: #fecaca;
 }
 
 .status-reason {
