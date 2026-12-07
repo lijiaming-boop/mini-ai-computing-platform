@@ -1,16 +1,17 @@
 # AI 工具使用说明
 
-本页记录可以从开发过程、源码和 GitHub PR 核对的 AI 辅助活动，覆盖功能分支整合、系统验证和架构文档校对。更早的功能提交沿用 Git 历史中的作者与变更记录。[交付要求](REQUIREMENTS.md) · [开发计划](DEVELOPMENT_PLAN.md)
+本页记录经项目方确认或可从源码及 GitHub PR 核对的 AI 辅助活动，覆盖前端开发、功能分支整合、系统验证和架构文档校对。[交付要求](REQUIREMENTS.md) · [开发计划](DEVELOPMENT_PLAN.md)
 
 ## 使用工具与分工
 
-可确认使用的 AI 工具是 **OpenAI Codex**。它协助阅读源码、比较分支差异、处理合并冲突、编写验证脚本和整理文档。Git、GitHub CLI、pytest、Playwright／Chromium、Docker、kind 和 kubectl 用于提交、部署或验证。结论依据运行输出、响应数据与版本记录。
+前端开发由 **Antigravity** 完成。**OpenAI Codex** 用于功能分支整合、接口适配、系统验证与文档校对。Git、GitHub CLI、pytest、Playwright／Chromium、Docker、kind 和 kubectl 用于提交、部署或验证。
 
-| 工作 | Codex 如何协助 | 核验证据 |
+| 工作 | 工具与分工 | 核验证据 |
 | --- | --- | --- |
-| 功能分支整合 | 比较任务恢复、多副本调度、GPU 卡号分配、Kubernetes 和前端分支，处理冲突并接通 SQLite 与 PostgreSQL 的分配链路。 | 用 Git 核对各分支已纳入合并历史，检查合并后的树与测试版本一致。[功能整合 PR](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/1) |
-| 并发和端到端验证 | 复用现有集成用例，编写临时脚本驱动真实浏览器、HTTP 服务和临时 Kubernetes 集群。 | 核对 API 返回、逐卡分配、重启后的记录及 Kubernetes Job 状态。[验证记录](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/1) |
-| 架构文档校对 | 沿 FastAPI 入口、调度器、存储、控制台和 Kubernetes 客户端核对现行实现，更新文档与流程图。 | 用 API 复现调度示例，检查 Mermaid 语法及文档链接。[架构更新 PR](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/2) |
+| 前端开发 | Antigravity 完成 GPU 调度控制台的前端开发。 | 前端开发工具由项目方确认。[前端分支提交](https://github.com/lijiaming-boop/mini-ai-computing-platform/commit/f050672b252dd3bd4e180a8373e956fa62b19723) |
+| 功能分支整合 | Codex 处理分支冲突，接通 SQLite 与 PostgreSQL 的分配链路，并对齐控制台的卡号显示与 Kubernetes Job 状态。 | 用 Git 核对各分支已纳入合并历史，检查合并后的树与测试版本一致。[功能整合 PR](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/1) |
+| 并发和端到端验证 | Codex 复用现有集成用例，编写临时脚本驱动真实浏览器、HTTP 服务和临时 Kubernetes 集群。 | 核对 API 返回、逐卡分配、重启后的记录及 Kubernetes Job 状态。[验证记录](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/1) |
+| 架构文档校对 | Codex 沿 FastAPI 入口、调度器、存储、控制台和 Kubernetes 客户端核对现行实现，更新文档与流程图。 | 用 API 复现调度示例，检查 Mermaid 语法及文档链接。[架构更新 PR](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/2) |
 
 ## 发现的偏差与处理
 
