@@ -3,42 +3,242 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GPU 任务管理 · Mini AI Computing Platform</title>
+  <title>GPU 任务调度控制台 · Mini AI Computing Platform</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header>
-      <h1>GPU 任务管理</h1>
-      <button type="button" id="refresh">刷新总览</button>
+  <div class="page-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title-row">
+          <h1>Mini AI Computing Platform</h1>
+          <span class="tag tag-brand">GPU 调度控制台</span>
+        </div>
+        <p class="brand-subtitle">实时观测节点 GPU 槽位分配、Best Fit 调度队列、任务状态变更与异常拦截</p>
+      </div>
+
+      <div class="topbar-controls">
+        <div id="connection-badge" class="connection-badge is-connecting" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connection-text">正在连接服务…</span>
+          <span id="last-sync" class="sync-time"></span>
+        </div>
+
+        <label class="poll-toggle" title="每 2 秒自动从 /api/overview 同步集群快照">
+          <input type="checkbox" id="auto-poll" checked>
+          <span>实时轮询 (2s)</span>
+        </label>
+
+        <button type="button" id="refresh" class="btn btn-secondary">立即刷新</button>
+        <a href="/docs" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">API 文档 ↗</a>
+      </div>
     </header>
 
-    <section aria-labelledby="cluster-heading">
-      <h2 id="cluster-heading">计算节点</h2>
-      <div id="nodes" class="nodes"></div>
-    </section>
-
-    <section aria-labelledby="submit-heading">
-      <h2 id="submit-heading">提交任务</h2>
-      <form id="submit-task" novalidate>
-        <label>任务名称<input name="name" required autocomplete="off"></label>
-        <label>GPU 数量（1–4）<input name="gpu_count" type="number" min="1" max="4" step="1" value="1" required></label>
-        <button class="primary" type="submit">提交任务</button>
-      </form>
-      <p id="feedback" role="status"></p>
-    </section>
-
-    <section aria-labelledby="tasks-heading">
-      <h2 id="tasks-heading">任务列表</h2>
-      <p id="read-error" role="alert"></p>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>ID</th><th>名称</th><th>GPU</th><th>状态</th><th>当前节点</th><th>操作</th></tr></thead>
-          <tbody id="tasks"></tbody>
-        </table>
+    <div id="read-error" class="global-alert" role="alert" hidden>
+      <div class="global-alert-body">
+        <strong id="read-error-title">无法获取集群状态</strong>
+        <p id="read-error-detail"></p>
       </div>
-    </section>
-  </main>
+      <button type="button" id="retry-refresh" class="btn btn-danger-outline">立即重试</button>
+    </div>
+
+    <main class="dashboard">
+      <!-- Cluster KPI Summary -->
+      <section class="kpi-grid" aria-label="集群资源概览">
+        <article class="kpi-card">
+          <div class="kpi-label">集群 GPU 总用量</div>
+          <div class="kpi-value" id="kpi-cluster-gpu">—</div>
+          <div class="kpi-meta" id="kpi-cluster-meta">正在加载节点容量…</div>
+        </article>
+
+        <article class="kpi-card" id="kpi-single-node-card">
+          <div class="kpi-label">最大单节点空闲（决定单任务上限）</div>
+          <div class="kpi-value" id="kpi-max-single">—</div>
+          <div class="kpi-meta" id="kpi-max-single-meta">单任务只能在单个节点上分配整卡</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">活跃与等待任务</div>
+          <div class="kpi-value" id="kpi-active-tasks">—</div>
+          <div class="kpi-meta" id="kpi-active-meta">等待快照同步…</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">已结束任务</div>
+          <div class="kpi-value" id="kpi-terminal-tasks">—</div>
+          <div class="kpi-meta" id="kpi-terminal-meta">已完成与已取消累计</div>
+        </article>
+      </section>
+
+      <!-- Workspace: Nodes + Submit -->
+      <div class="workspace-grid">
+        <section class="panel panel-nodes" aria-labelledby="cluster-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="cluster-heading">计算节点资源</h2>
+              <p class="panel-caption">Best Fit 调度：优先分配给放入后剩余 GPU 最少的节点（平局按节点名）</p>
+            </div>
+            <span id="stale-pill" class="tag tag-warning" hidden>快照可能已过期</span>
+          </div>
+          <div id="nodes" class="nodes-grid"></div>
+        </section>
+
+        <section class="panel panel-submit" aria-labelledby="submit-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="submit-heading">提交 GPU 任务</h2>
+              <p class="panel-caption">通过 <code>POST /api/tasks</code> 实时提交并触发调度</p>
+            </div>
+          </div>
+
+          <form id="submit-task" class="submit-form" novalidate>
+            <div class="field-group" id="field-name">
+              <label for="task-name">任务名称 <span class="required-mark">*</span></label>
+              <input
+                id="task-name"
+                name="name"
+                type="text"
+                placeholder="例如：A、llama-finetune-01"
+                autocomplete="off"
+                aria-describedby="error-name"
+              >
+              <p id="error-name" class="field-error" hidden></p>
+            </div>
+
+            <div class="field-group" id="field-gpu_count">
+              <div class="field-label-row">
+                <label for="task-gpu-count">申请 GPU 数量（1–4 整卡）<span class="required-mark">*</span></label>
+                <span class="field-hint">支持手动输入非法值以验证 422 拦截</span>
+              </div>
+              <div class="gpu-input-row">
+                <input
+                  id="task-gpu-count"
+                  name="gpu_count"
+                  type="text"
+                  inputmode="numeric"
+                  value="1"
+                  placeholder="1–4"
+                  autocomplete="off"
+                  aria-describedby="error-gpu_count"
+                >
+                <div class="quick-pills" role="group" aria-label="快捷选择 GPU 数量">
+                  <button type="button" class="pill-btn is-active" data-gpu="1">1 卡</button>
+                  <button type="button" class="pill-btn" data-gpu="2">2 卡</button>
+                  <button type="button" class="pill-btn" data-gpu="3">3 卡</button>
+                  <button type="button" class="pill-btn" data-gpu="4">4 卡</button>
+                </div>
+              </div>
+              <p id="error-gpu_count" class="field-error" hidden></p>
+            </div>
+
+            <div id="submit-preview" class="preview-box" aria-live="polite"></div>
+
+            <div class="form-actions">
+              <button id="submit-btn" class="btn btn-primary" type="submit">提交任务</button>
+              <button id="reset-btn" class="btn btn-secondary" type="button">重置</button>
+            </div>
+          </form>
+
+          <div id="feedback" class="feedback-banner" role="status" aria-live="polite" hidden></div>
+        </section>
+      </div>
+
+      <!-- Task List Panel -->
+      <section class="panel panel-tasks" aria-labelledby="tasks-heading">
+        <div class="panel-header tasks-header">
+          <div>
+            <h2 id="tasks-heading">任务列表与状态</h2>
+            <p class="panel-caption">展示所有持久化任务，运行中任务可完成或取消，排队任务可取消</p>
+          </div>
+
+          <div class="tasks-toolbar">
+            <div class="filter-tabs" id="status-filters" role="tablist" aria-label="按任务状态筛选">
+              <button type="button" class="filter-tab is-active" data-status="ALL" role="tab" aria-selected="true">全部 <span class="tab-count" data-count="ALL">0</span></button>
+              <button type="button" class="filter-tab" data-status="RUNNING" role="tab" aria-selected="false">运行中 <span class="tab-count" data-count="RUNNING">0</span></button>
+              <button type="button" class="filter-tab" data-status="QUEUED" role="tab" aria-selected="false">排队中 <span class="tab-count" data-count="QUEUED">0</span></button>
+              <button type="button" class="filter-tab" data-status="COMPLETED" role="tab" aria-selected="false">已完成 <span class="tab-count" data-count="COMPLETED">0</span></button>
+              <button type="button" class="filter-tab" data-status="CANCELED" role="tab" aria-selected="false">已取消 <span class="tab-count" data-count="CANCELED">0</span></button>
+            </div>
+
+            <div class="search-sort-group">
+              <input
+                type="search"
+                id="task-search"
+                class="search-input"
+                placeholder="搜索 ID / 名称 / 节点…"
+                aria-label="搜索任务"
+              >
+              <select id="task-sort" class="sort-select" aria-label="排序方式">
+                <option value="id-asc">入队顺序 (ID ↑)</option>
+                <option value="id-desc">最新提交 (ID ↓)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div id="queue-notice" class="queue-notice" hidden></div>
+
+        <div class="table-wrap">
+          <table class="tasks-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>任务名称</th>
+                <th>申请 GPU</th>
+                <th>状态与调度说明</th>
+                <th>当前节点</th>
+                <th>时间记录</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tasks"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Live Activity Feed -->
+      <section class="panel panel-events" aria-labelledby="events-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="events-heading">实时观测日志</h2>
+            <p class="panel-caption">记录本会话内的任务提交、自动补位、状态转换、异常拦截与连接恢复</p>
+          </div>
+          <button type="button" id="clear-events" class="btn btn-ghost btn-sm">清空日志</button>
+        </div>
+        <ul id="event-log" class="event-log" aria-live="polite">
+          <li class="event-empty">等待首次数据同步…</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <!-- Task Detail Modal (GET /api/tasks/{id}) -->
+  <dialog id="task-detail-dialog" class="detail-dialog" aria-labelledby="detail-dialog-title">
+    <div class="detail-dialog-inner">
+      <div class="detail-header">
+        <div>
+          <span class="detail-eyebrow">任务实时详情 · <code>GET /api/tasks/{id}</code></span>
+          <h3 id="detail-dialog-title">任务详情</h3>
+        </div>
+        <button type="button" id="close-detail" class="btn btn-ghost btn-sm" aria-label="关闭详情">✕</button>
+      </div>
+
+      <div id="detail-body" class="detail-body"></div>
+
+      <div class="detail-footer">
+        <div id="detail-feedback" class="detail-feedback" hidden></div>
+        <div class="detail-actions-row">
+          <div id="detail-primary-actions" class="detail-actions"></div>
+          <button type="button" id="refresh-detail" class="btn btn-secondary btn-sm">重新查询此任务</button>
+        </div>
+        <details class="debug-api-panel">
+          <summary>接口边界验证（幂等重试 200 / 状态冲突 409）</summary>
+          <p class="debug-caption">可直接向后端发送完成或取消请求，验证终态幂等返回与冲突拦截：</p>
+          <div id="detail-debug-actions" class="detail-actions"></div>
+        </details>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>
