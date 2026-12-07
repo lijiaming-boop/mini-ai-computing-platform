@@ -1,20 +1,24 @@
 # mini-ai-computing-platform
 Mini AI Computing Platform（迷你智算平台）— GPU 任务管理与调度平台，爱诗科技 7 天开放式项目
 
-## Day 1 · 本地运行
+## 本地运行
 
-以下命令适用于 Linux 或 macOS。已检出本分支时，从创建虚拟环境开始。已验证环境为 Python 3.12.16 和 SQLite 3.53.1。SQLite 随 Python 提供，前端无需安装 Node.js 或构建。
+在本分支的仓库根目录运行以下命令。已验证环境为 Windows、Python 3.12.4 和 SQLite 3.45.3。SQLite 随 Python 提供。
 
 ```bash
-git clone --branch feat/day1-skeleton https://github.com/lijiaming-boop/mini-ai-computing-platform.git
-cd mini-ai-computing-platform
-python3.12 -m venv .venv
-source .venv/bin/activate
+python -m venv .venv
+```
+
+PowerShell 中运行 `.\.venv\Scripts\Activate.ps1` 激活环境，Linux 或 macOS 中运行 `source .venv/bin/activate`。随后安装依赖并启动服务。
+
+```bash
 python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-打开 [GPU 任务管理页面](http://127.0.0.1:8000/) 或 [交互式 API 文档](http://127.0.0.1:8000/docs)。首次启动会创建 `data/app.db` 并记录绝对路径。运行用户需要能写入 `data/`。重启同一份检出会继续使用原数据库。需要空集群演示时，可使用另一份干净检出。
+启动日志会打印数据库绝对路径。新环境默认使用仓库下的 `data/platform.sqlite3`。若默认文件尚未创建且已有 Day 1 的 `data/app.db`，服务会继续打开旧库。运行用户需要能写入数据目录。[GPU 任务管理页面](http://127.0.0.1:8000/) · [交互式 API 文档](http://127.0.0.1:8000/docs)
+
+如需独立演示库，可在启动前设置环境变量 `PLATFORM_DB_PATH`，相对路径以仓库根目录为基准。例如在 PowerShell 中执行 `$env:PLATFORM_DB_PATH = "data/demo.sqlite3"`，在 Bash 中执行 `export PLATFORM_DB_PATH=data/demo.sqlite3`。选用新文件可从空集群开始演示。重启时使用同一文件，服务会校验已保存的任务与节点占用，并按原任务 ID 接续队列。
 
 ### 页面验收
 
@@ -23,7 +27,10 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 | 提交 A，申请 4 卡 | A 在 `node-a` 运行，节点空闲量分别为 0、2。 |
 | 提交 B，申请 2 卡 | B 在 `node-b` 运行，两节点都已用满。 |
 | 提交 C，申请 1 卡 | C 为 `QUEUED`，当前节点为空，页面解释排队原因。 |
+| 停止服务，用原命令和数据库路径重新启动并刷新页面 | A、B 的运行节点以及 C 的 ID 和排队状态均可复查。 |
 | 完成 A | C 自动在 `node-a` 运行，节点空闲量变为 3、0。 |
+| 通过 API 文档对 A 再执行一次完成 | 返回 A 的原终态记录，C 继续占用 1 卡。 |
+| 取消 C | C 为 `CANCELED`，节点空闲量变为 4、0。 |
 | 申请 5 卡 | 表单显示 HTTP 422 和合法 GPU 数量范围，任务列表保持原样。 |
 
 ### 架构与技术栈
@@ -34,7 +41,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ### 运行测试
 
-在仓库根目录激活上述虚拟环境后执行以下命令。pytest 直接测试调度函数，API 测试通过 HTTPX TestClient 使用独立的临时数据库。
+在仓库根目录激活上述虚拟环境后执行以下命令。测试使用独立的临时数据库，覆盖调度、状态转换、并发争卡、查询快照、补位失败回滚，以及重新打开同一数据库后的队列顺序。
 
 ```bash
 python -m pytest -q
@@ -42,7 +49,7 @@ python -m pytest -q
 
 ### 已知限制
 
-当前交付模拟两台固定节点的六张 GPU，任务只能在单个节点上运行，结束时间由用户手动决定。队首放不下时，小任务可以先运行，持续到来的小任务可能延长大任务的等待时间。提交请求没有去重键，遇到连接中断时应先刷新任务列表再决定是否重试。Day 1 自动化覆盖调度与 HTTP 冒烟场景，并发压力与故障恢复的专项验证留待后续。
+当前交付模拟两台固定节点的六张 GPU，任务只能在单个节点上运行，结束时间由用户手动决定。队首放不下时，小任务可以先运行，持续到来的小任务可能延长大任务的等待时间。提交请求没有去重键，遇到连接中断时应先刷新任务列表再决定是否重试。
 
 ### 项目文档
 

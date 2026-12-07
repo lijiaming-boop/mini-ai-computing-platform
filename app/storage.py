@@ -45,23 +45,55 @@ def transaction(path: Path, *, write: bool = False):
             raise
 
 
+def check_recovery(db: sqlite3.Connection) -> None:
+    if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise ValueError("SQLite integrity check failed")
+    primary_key = [(row["name"], row["type"].upper()) for row in db.execute(
+        "PRAGMA table_info(tasks)"
+    ) if row["pk"]]
+    if primary_key != [("id", "INTEGER")]:
+        raise ValueError("Expected tasks.id to be the integer primary key")
+
+    for row in db.execute(f"SELECT {TASK_COLUMNS} FROM tasks"):
+        task = Task(**dict(row))
+        if task.status == TaskStatus.RUNNING:
+            if task.node_id not in NODE_CAPACITIES:
+                raise ValueError(f"Running task {task.id} has no valid node")
+        elif task.node_id is not None:
+            raise ValueError(f"Inactive task {task.id} still has a node")
+
+        if task.status == TaskStatus.QUEUED and task.started_at is not None:
+            raise ValueError(f"Queued task {task.id} has a start time")
+        if task.status in (TaskStatus.RUNNING, TaskStatus.COMPLETED) and task.started_at is None:
+            raise ValueError(f"Missing start time for task {task.id}")
+        terminal = task.status in (TaskStatus.COMPLETED, TaskStatus.CANCELED)
+        if terminal != (task.finished_at is not None):
+            raise ValueError(f"Inconsistent finish time for task {task.id}")
+    if any(node.free < 0 for node in nodes(db)):
+        raise ValueError("GPU allocations exceed node capacity")
+
+
 def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db:
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                db.execute("BEGIN")
+                empty = db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None
+                if not empty:
+                    check_recovery(db)
+        except (sqlite3.DatabaseError, ValueError) as exc:
+            raise RuntimeError(f"Cannot recover SQLite database at {path}: {exc}") from exc
+
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise RuntimeError(f"Could not enable SQLite WAL at {path}")
-        new_database = db.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table'").fetchone() is None
-    with transaction(path, write=new_database) as db:
-        if new_database:
-            db.execute(CREATE_TASKS)
-            db.execute("CREATE INDEX IF NOT EXISTS tasks_queue ON tasks(status, id)")
-            db.execute("CREATE INDEX IF NOT EXISTS tasks_usage ON tasks(status, node_id)")
-        # Check the existing database before serving requests. Never rebuild it on failure.
-        db.execute(f"SELECT {TASK_COLUMNS} FROM tasks LIMIT 0")
-        if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-            raise RuntimeError(f"SQLite integrity check failed at {path}")
-        if any(node.free < 0 for node in nodes(db)):
-            raise RuntimeError(f"GPU allocations exceed node capacity at {path}")
+        if empty:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(CREATE_TASKS)
+                db.execute("CREATE INDEX IF NOT EXISTS tasks_queue ON tasks(status, id)")
+                db.execute("CREATE INDEX IF NOT EXISTS tasks_usage ON tasks(status, node_id)")
 
 
 def tasks(db: sqlite3.Connection) -> list[Task]:

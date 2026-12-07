@@ -7,15 +7,15 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api import register_api
-from .config import APP_DIR, DATABASE_PATH
+from .config import APP_DIR, database_path
 from .service import TaskService
 from .storage import initialize
 
 STATIC_DIR = APP_DIR / "static"
 
 
-def create_app(db_path: Path = DATABASE_PATH) -> FastAPI:
-    path = db_path.resolve()
+def create_app(db_path: Path | None = None) -> FastAPI:
+    path = database_path() if db_path is None else db_path.resolve()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
