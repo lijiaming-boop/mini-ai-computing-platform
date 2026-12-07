@@ -15,7 +15,7 @@
           <h1>Mini AI Computing Platform</h1>
           <span class="tag tag-brand">GPU 调度控制台</span>
         </div>
-        <p class="brand-subtitle">实时观测节点 GPU 槽位分配、Best Fit 调度队列、任务状态变更与异常拦截</p>
+        <p class="brand-subtitle">查看各节点的 GPU 卡号、等待队列和任务状态</p>
       </div>
 
       <div class="topbar-controls">
@@ -77,7 +77,7 @@
           <div class="panel-header">
             <div>
               <h2 id="cluster-heading">计算节点资源</h2>
-              <p class="panel-caption">Best Fit 调度：优先分配给放入后剩余 GPU 最少的节点（平局按节点名）</p>
+              <p class="panel-caption" id="scheduling-policy">正在读取调度策略…</p>
             </div>
             <span id="stale-pill" class="tag tag-warning" hidden>快照可能已过期</span>
           </div>

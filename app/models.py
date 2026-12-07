@@ -3,6 +3,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from .scheduler import SchedulingPolicy
+
 
 class TaskStatus(StrEnum):
     QUEUED = "QUEUED"
@@ -20,6 +22,7 @@ class Task(TaskCreate):
     id: int
     status: TaskStatus
     node_id: str | None
+    gpu_ids: list[int]
     created_at: str
     started_at: str | None
     finished_at: str | None
@@ -30,8 +33,10 @@ class Node(BaseModel):
     capacity: int
     used: int
     free: int
+    available_to_new: int
 
 
 class Overview(BaseModel):
+    scheduling_policy: SchedulingPolicy
     tasks: list[Task]
     nodes: list[Node]

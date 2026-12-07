@@ -1,6 +1,11 @@
 const POLL_INTERVAL_MS = 2000;
 const MAX_EVENT_LOG = 40;
 const QUEUED_REASON = "已排队，暂无单个节点有足够的空闲 GPU。";
+const POLICY_LABELS = {
+  fifo: "严格 FIFO · 队首获得 GPU 后，才会调度下一项任务",
+  greedy_backfill: "贪心回填 · 后续任务可以使用放得下它的空闲节点",
+  fair_backfill: "公平回填 · 为最早受阻任务预留卡号，其他空闲卡可供后续任务使用",
+};
 
 const SLOT_PALETTE = [
   { bg: "#ecfdf5", border: "#6ee7b7", fg: "#065f46" },
@@ -41,6 +46,7 @@ const els = {
   kpiTerminalMeta: document.querySelector("#kpi-terminal-meta"),
 
   nodesContainer: document.querySelector("#nodes"),
+  schedulingPolicy: document.querySelector("#scheduling-policy"),
 
   submitForm: document.querySelector("#submit-task"),
   nameInput: document.querySelector("#task-name"),
@@ -348,8 +354,8 @@ function syncQuickPills() {
 function bestFitPreviewNode(nodes, gpuCount) {
   let best = null;
   for (const node of nodes) {
-    if (node.free < gpuCount) continue;
-    const leftover = node.free - gpuCount;
+    if (node.available_to_new < gpuCount) continue;
+    const leftover = node.available_to_new - gpuCount;
     if (
       best === null ||
       leftover < best.leftover ||
@@ -397,7 +403,10 @@ function renderSubmitPreview() {
 
   if (fit) {
     box.classList.add("is-ready");
-    box.textContent = `资源充足 · 预计按 Best Fit 立即分配至 ${fit.node.node_id} 运行（分配后该节点剩余 ${fit.leftover} 卡）。`;
+    box.textContent = `预计立即分配至 ${fit.node.node_id}，分配后该节点空闲 ${fit.node.free - count} 卡。`;
+  } else if (maxSingleFree >= count) {
+    box.classList.add("is-queued");
+    box.textContent = "当前节点有足够空闲卡，调度策略优先保障队首任务，本次申请预计排队。";
   } else if (totalFree >= count) {
     box.classList.add("is-queued");
     box.textContent = `单节点资源不足（碎片化）· 集群共空闲 ${totalFree} 卡，但最大单节点仅剩 ${maxSingleFree} 卡，无法单节点承接 ${count} 卡；提交后将创建并进入 QUEUED 排队。`;
@@ -426,9 +435,9 @@ function renderKpis(overview) {
   if (totalFree === 0) {
     els.kpiMaxSingleMeta.textContent = "所有节点已满载，新提交合法任务将进入排队";
   } else if (isFragmented) {
-    els.kpiMaxSingleMeta.textContent = `集群共空 ${totalFree} 卡，但跨节点不可合并，单任务最多立即跑 ${maxSingleFree} 卡`;
+    els.kpiMaxSingleMeta.textContent = `集群共空 ${totalFree} 卡，单节点最多空闲 ${maxSingleFree} 卡`;
   } else {
-    els.kpiMaxSingleMeta.textContent = `单节点可直接承接 ≤ ${maxSingleFree} 卡任务`;
+    els.kpiMaxSingleMeta.textContent = `单节点最多空闲 ${maxSingleFree} 卡`;
   }
 
   const running = tasks.filter((t) => t.status === "RUNNING");
@@ -476,7 +485,7 @@ function buildNodeCard(node, runningTasksOnNode) {
     document.createTextNode(`空闲 ${node.free} `),
     el("span", "", `/ ${node.capacity} GPU`)
   );
-  const usageSub = el("div", "node-usage-sub", `已用 ${node.used} · ${pct}%`);
+  const usageSub = el("div", "node-usage-sub", `已用 ${node.used} · 新任务可用 ${node.available_to_new} 卡`);
   metrics.append(freePrimary, usageSub);
 
   const track = el("div", "progress-track");
@@ -493,8 +502,8 @@ function buildNodeCard(node, runningTasksOnNode) {
   const slotsGrid = el("div", "gpu-slots");
   const slotAssignments = [];
   for (const task of runningTasksOnNode) {
-    for (let i = 0; i < task.gpu_count; i += 1) {
-      slotAssignments.push(task);
+    for (const gpuId of task.gpu_ids) {
+      slotAssignments[gpuId] = task;
     }
   }
 
@@ -518,7 +527,7 @@ function buildNodeCard(node, runningTasksOnNode) {
       const slot = el("div", "gpu-slot is-free");
       slot.append(
         el("span", "gpu-slot-index", `GPU ${idx}`),
-        el("span", "gpu-slot-label", "空闲可用")
+        el("span", "gpu-slot-label", "空闲")
       );
       slotsGrid.append(slot);
     }
@@ -546,6 +555,7 @@ function buildNodeCard(node, runningTasksOnNode) {
 }
 
 function renderNodes(overview) {
+  els.schedulingPolicy.textContent = POLICY_LABELS[overview.scheduling_policy];
   const { nodes, tasks } = overview;
   const cards = nodes.map((node) => {
     const running = tasks.filter(
@@ -610,11 +620,10 @@ function buildTaskRow(task, queueRankMap, totalFree, maxSingleFree) {
     if (rank !== undefined) {
       reason.append(el("span", "queue-rank-tag", `队列第 ${rank} 位`));
     }
-    const extraFragmentNote =
-      totalFree >= task.gpu_count
-        ? `（当前集群总空闲 ${totalFree} 卡，但最大单节点仅空 ${maxSingleFree} 卡）`
-        : "";
-    reason.append(document.createTextNode(`${QUEUED_REASON}${extraFragmentNote}`));
+    const explanation = maxSingleFree >= task.gpu_count
+      ? "当前策略优先保障排在前面的任务。"
+      : `${QUEUED_REASON}集群共空 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡。`;
+    reason.append(document.createTextNode(explanation));
     statusCell.append(reason);
   }
   row.append(statusCell);
@@ -693,8 +702,7 @@ function renderTasks(overview) {
   if (queuedOrdered.length > 0) {
     els.queueNotice.hidden = false;
     els.queueNotice.textContent =
-      `当前有 ${queuedOrdered.length} 个任务处于排队状态：${QUEUED_REASON} ` +
-      `集群总空闲 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡；任一运行中任务释放资源后，系统将按入队 ID 顺序自动扫描并补位。`;
+      `当前有 ${queuedOrdered.length} 个任务排队。集群总空闲 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡。`;
   } else {
     els.queueNotice.hidden = true;
   }
@@ -947,12 +955,12 @@ async function handleSubmit(event) {
       showFeedback(
         "warning",
         `HTTP ${status} · 任务 #${task.id}「${task.name}」已受理并排队（QUEUED）`,
-        `${QUEUED_REASON} 当前未占用 GPU，无需重复提交；待单节点空闲达到 ${task.gpu_count} 卡后将自动运行。`
+        "当前未占用 GPU，系统将按队列策略自动分配。"
       );
       pushEvent(
         "warning",
         "已排队",
-        `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ 资源不足进入 QUEUED`
+        `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ QUEUED`
       );
     }
 
@@ -1068,6 +1076,7 @@ function renderTaskDetailContent(task) {
     ["申请 GPU", `${task.gpu_count} 张整卡`],
     ["当前状态", `${task.status} (${STATUS_LABELS[task.status] || task.status})`],
     ["分配节点", task.node_id ?? "—（未占用节点）"],
+    ["节点内 GPU 编号", task.gpu_ids.join(", ") || "—"],
     ["创建时间", formatFullDateTime(task.created_at)],
     ["启动时间", formatFullDateTime(task.started_at)],
     ["结束时间", formatFullDateTime(task.finished_at)],

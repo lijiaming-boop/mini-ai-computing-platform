@@ -14,10 +14,11 @@ def test_fill_cluster_and_queue(client):
     overview = client.get("/api/overview")
     assert overview.status_code == 200
     assert overview.json() == {
+        "scheduling_policy": "fair_backfill",
         "tasks": created,
         "nodes": [
-            {"node_id": "node-a", "capacity": 4, "used": 4, "free": 0},
-            {"node_id": "node-b", "capacity": 2, "used": 2, "free": 0},
+            {"node_id": "node-a", "capacity": 4, "used": 4, "free": 0, "available_to_new": 0},
+            {"node_id": "node-b", "capacity": 2, "used": 2, "free": 0, "available_to_new": 0},
         ],
     }
 
