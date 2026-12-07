@@ -1,0 +1,314 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<svg role="img" aria-labelledby="chart-title chart-description" xmlns:xlink="http://www.w3.org/1999/xlink" width="694.8pt" height="450pt" viewBox="0 0 694.8 450" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <title id="chart-title">GPU 调度策略的任务等待时间</title>
+ <desc id="chart-description">按严格 FIFO、贪心回填、公平回填排列。持续到达 1 卡任务时，4 卡任务等待 4、15、4 轮，首个 1 卡任务等待 4、0、0 轮，24 个 1 卡任务最长等待 6、2、4 轮。持续到达 4 卡任务时，1 卡任务等待 4、0、0 轮。</desc>
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:title>GPU 调度策略的任务等待时间</dc:title>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 450
+L 694.8 450
+L 694.8 0
+L 0 0
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 222.336 403.2
+L 654.5016 403.2
+L 654.5016 136.8
+L 222.336 136.8
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="matplotlib.axis_1">
+    <g id="xtick_1">
+     <g id="line2d_1">
+      <path d="M 222.336 403.2
+L 222.336 136.8
+" clip-path="url(#pd730f3ec30)" style="fill: none; stroke: #dfe6e9; stroke-width: 0.75; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_2"/>
+     <g id="text_1">
+      <text style="font-size: 9.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #536677" x="222.336" y="416.751709" transform="rotate(-0 222.336 416.751709)">0</text>
+     </g>
+    </g>
+    <g id="xtick_2">
+     <g id="line2d_3">
+      <path d="M 302.120418 403.2
+L 302.120418 136.8
+" clip-path="url(#pd730f3ec30)" style="fill: none; stroke: #dfe6e9; stroke-width: 0.75; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_4"/>
+     <g id="text_2">
+      <text style="font-size: 9.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #536677" x="302.120418" y="416.751709" transform="rotate(-0 302.120418 416.751709)">3</text>
+     </g>
+    </g>
+    <g id="xtick_3">
+     <g id="line2d_5">
+      <path d="M 381.904837 403.2
+L 381.904837 136.8
+" clip-path="url(#pd730f3ec30)" style="fill: none; stroke: #dfe6e9; stroke-width: 0.75; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_6"/>
+     <g id="text_3">
+      <text style="font-size: 9.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #536677" x="381.904837" y="416.751709" transform="rotate(-0 381.904837 416.751709)">6</text>
+     </g>
+    </g>
+    <g id="xtick_4">
+     <g id="line2d_7">
+      <path d="M 461.689255 403.2
+L 461.689255 136.8
+" clip-path="url(#pd730f3ec30)" style="fill: none; stroke: #dfe6e9; stroke-width: 0.75; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_8"/>
+     <g id="text_4">
+      <text style="font-size: 9.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #536677" x="461.689255" y="416.751709" transform="rotate(-0 461.689255 416.751709)">9</text>
+     </g>
+    </g>
+    <g id="xtick_5">
+     <g id="line2d_9">
+      <path d="M 541.473674 403.2
+L 541.473674 136.8
+" clip-path="url(#pd730f3ec30)" style="fill: none; stroke: #dfe6e9; stroke-width: 0.75; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_10"/>
+     <g id="text_5">
+      <text style="font-size: 9.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #536677" x="541.473674" y="416.751709" transform="rotate(-0 541.473674 416.751709)">12</text>
+     </g>
+    </g>
+    <g id="xtick_6">
+     <g id="line2d_11">
+      <path d="M 621.258092 403.2
+L 621.258092 136.8
+" clip-path="url(#pd730f3ec30)" style="fill: none; stroke: #dfe6e9; stroke-width: 0.75; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_12"/>
+     <g id="text_6">
+      <text style="font-size: 9.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: middle; fill: #536677" x="621.258092" y="416.751709" transform="rotate(-0 621.258092 416.751709)">15</text>
+     </g>
+    </g>
+   </g>
+   <g id="matplotlib.axis_2"/>
+   <g id="bar-four_card_wait-fifo">
+    <path d="M 222.336 172.291355
+L 328.715225 172.291355
+L 328.715225 181.400516
+L 222.336 181.400516
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #485e87"/>
+   </g>
+   <g id="bar-four_card_wait-greedy_backfill">
+    <path d="M 222.336 184.666065
+L 621.258092 184.666065
+L 621.258092 193.775226
+L 222.336 193.775226
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #b75c25"/>
+   </g>
+   <g id="bar-four_card_wait-fair_backfill">
+    <path d="M 222.336 197.040774
+L 328.715225 197.040774
+L 328.715225 206.149935
+L 222.336 206.149935
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #0c796d"/>
+   </g>
+   <g id="bar-first_single_wait-fifo">
+    <path d="M 222.336 227.290065
+L 328.715225 227.290065
+L 328.715225 236.399226
+L 222.336 236.399226
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #485e87"/>
+   </g>
+   <g id="bar-first_single_wait-greedy_backfill">
+    <path d="M 222.336 239.664774
+L 222.336 239.664774
+L 222.336 248.773935
+L 222.336 248.773935
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #b75c25"/>
+   </g>
+   <g id="bar-first_single_wait-fair_backfill">
+    <path d="M 222.336 252.039484
+L 222.336 252.039484
+L 222.336 261.148645
+L 222.336 261.148645
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #0c796d"/>
+   </g>
+   <g id="bar-max_single_wait-fifo">
+    <path d="M 222.336 282.288774
+L 381.904837 282.288774
+L 381.904837 291.397935
+L 222.336 291.397935
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #485e87"/>
+   </g>
+   <g id="bar-max_single_wait-greedy_backfill">
+    <path d="M 222.336 294.663484
+L 275.525612 294.663484
+L 275.525612 303.772645
+L 222.336 303.772645
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #b75c25"/>
+   </g>
+   <g id="bar-max_single_wait-fair_backfill">
+    <path d="M 222.336 307.038194
+L 328.715225 307.038194
+L 328.715225 316.147355
+L 222.336 316.147355
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #0c796d"/>
+   </g>
+   <g id="bar-single_card_wait-fifo">
+    <path d="M 222.336 360.490065
+L 328.715225 360.490065
+L 328.715225 369.599226
+L 222.336 369.599226
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #485e87"/>
+   </g>
+   <g id="bar-single_card_wait-greedy_backfill">
+    <path d="M 222.336 372.864774
+L 222.336 372.864774
+L 222.336 381.973935
+L 222.336 381.973935
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #b75c25"/>
+   </g>
+   <g id="bar-single_card_wait-fair_backfill">
+    <path d="M 222.336 385.239484
+L 222.336 385.239484
+L 222.336 394.348645
+L 222.336 394.348645
+z
+" clip-path="url(#pd730f3ec30)" style="fill: #0c796d"/>
+   </g>
+   <g id="line2d_13">
+    <path d="M 222.336 403.2
+L 222.336 136.8
+" clip-path="url(#pd730f3ec30)" style="fill: none; stroke: #a3b1ba; stroke-width: 1.05; stroke-linecap: square"/>
+   </g>
+   <g id="value-four_card_wait-fifo">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #485e87" x="333.236342" y="179.610975" transform="rotate(-0 333.236342 179.610975)">4</text>
+   </g>
+   <g id="value-four_card_wait-greedy_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #b75c25" x="625.779209" y="191.985684" transform="rotate(-0 625.779209 191.985684)">15</text>
+   </g>
+   <g id="value-four_card_wait-fair_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #0c796d" x="333.236342" y="204.360394" transform="rotate(-0 333.236342 204.360394)">4</text>
+   </g>
+   <g id="value-first_single_wait-fifo">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #485e87" x="333.236342" y="234.609684" transform="rotate(-0 333.236342 234.609684)">4</text>
+   </g>
+   <g id="value-first_single_wait-greedy_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #b75c25" x="226.857117" y="246.984394" transform="rotate(-0 226.857117 246.984394)">0</text>
+   </g>
+   <g id="value-first_single_wait-fair_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #0c796d" x="226.857117" y="259.359104" transform="rotate(-0 226.857117 259.359104)">0</text>
+   </g>
+   <g id="value-max_single_wait-fifo">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #485e87" x="386.425954" y="289.608394" transform="rotate(-0 386.425954 289.608394)">6</text>
+   </g>
+   <g id="value-max_single_wait-greedy_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #b75c25" x="280.046729" y="301.983104" transform="rotate(-0 280.046729 301.983104)">2</text>
+   </g>
+   <g id="value-max_single_wait-fair_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #0c796d" x="333.236342" y="314.357813" transform="rotate(-0 333.236342 314.357813)">4</text>
+   </g>
+   <g id="value-single_card_wait-fifo">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #485e87" x="333.236342" y="367.809684" transform="rotate(-0 333.236342 367.809684)">4</text>
+   </g>
+   <g id="value-single_card_wait-greedy_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #b75c25" x="226.857117" y="380.184394" transform="rotate(-0 226.857117 380.184394)">0</text>
+   </g>
+   <g id="value-single_card_wait-fair_backfill">
+    <text style="font-weight: 700; font-size: 9.9px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #0c796d" x="226.857117" y="392.559104" transform="rotate(-0 226.857117 392.559104)">0</text>
+   </g>
+  </g>
+  <g id="patch_3">
+   <path d="M 38.214 101.7
+L 53.4996 101.7
+L 53.4996 95.4
+L 38.214 95.4
+z
+" style="fill: #485e87"/>
+  </g>
+  <g id="patch_4">
+   <path d="M 173.0052 101.7
+L 188.2908 101.7
+L 188.2908 95.4
+L 173.0052 95.4
+z
+" style="fill: #b75c25"/>
+  </g>
+  <g id="patch_5">
+   <path d="M 307.7964 101.7
+L 323.082 101.7
+L 323.082 95.4
+L 307.7964 95.4
+z
+" style="fill: #0c796d"/>
+  </g>
+  <g id="text_7">
+   <text style="font-weight: 700; font-size: 23px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #172c3d" x="38.214" y="40.533428" transform="rotate(-0 38.214 40.533428)">GPU 调度策略的任务等待时间</text>
+  </g>
+  <g id="text_8">
+   <text style="font-size: 11px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #47596a" x="38.214" y="69.389092" transform="rotate(-0 38.214 69.389092)">从入队到启动的调度轮数。0 轮表示任务在到达当轮启动。</text>
+  </g>
+  <g id="text_9">
+   <text style="font-size: 10.7px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #172c3d" x="61.1424" y="101.658956" transform="rotate(-0 61.1424 101.658956)">严格 FIFO</text>
+  </g>
+  <g id="text_10">
+   <text style="font-size: 10.7px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #172c3d" x="195.9336" y="101.68487" transform="rotate(-0 195.9336 101.68487)">贪心回填</text>
+  </g>
+  <g id="text_11">
+   <text style="font-size: 10.7px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #172c3d" x="330.7248" y="101.622175" transform="rotate(-0 330.7248 101.622175)">公平回填</text>
+  </g>
+  <g id="text_12">
+   <text style="font-weight: 700; font-size: 13.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #172c3d" x="38.214" y="150.811025" transform="rotate(-0 38.214 150.811025)">持续到达 1 卡任务</text>
+  </g>
+  <g id="text_13">
+   <text style="font-weight: 700; font-size: 13.3px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #172c3d" x="38.214" y="340.212831" transform="rotate(-0 38.214 340.212831)">持续到达 4 卡任务</text>
+  </g>
+  <g id="text_14">
+   <text style="font-size: 11.1px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #344a5a" x="47.2464" y="193.117786" transform="rotate(-0 47.2464 193.117786)">先到的 4 卡任务</text>
+  </g>
+  <g id="text_15">
+   <text style="font-size: 11.1px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #344a5a" x="47.2464" y="248.116495" transform="rotate(-0 47.2464 248.116495)">首个 1 卡任务</text>
+  </g>
+  <g id="text_16">
+   <text style="font-size: 11.1px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; fill: #344a5a" transform="translate(47.2464 295.42813)">24 个 1 卡任务中</text>
+   <text style="font-size: 11.1px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; fill: #344a5a" transform="translate(47.2464 310.797077)">的最长等待</text>
+  </g>
+  <g id="text_17">
+   <text style="font-size: 11.1px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #344a5a" x="47.2464" y="381.316495" transform="rotate(-0 47.2464 381.316495)">其间到达的 1 卡任务</text>
+  </g>
+  <g id="text_18">
+   <text style="font-size: 9.5px; font-family: 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', 'DejaVu Sans', sans-serif; text-anchor: end; fill: #47596a" x="654.5016" y="437.4" transform="rotate(-0 654.5016 437.4)">等待轮数（轮）</text>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pd730f3ec30">
+   <rect x="222.336" y="136.8" width="432.1656" height="266.4"/>
+  </clipPath>
+ </defs>
+</svg>
