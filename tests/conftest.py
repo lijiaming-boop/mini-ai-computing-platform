@@ -4,6 +4,11 @@ from fastapi.testclient import TestClient
 from app.main import create_app
 
 
+@pytest.fixture(autouse=True)
+def isolate_database_config(monkeypatch):
+    monkeypatch.delenv("PLATFORM_DATABASE_URL", raising=False)
+
+
 @pytest.fixture
 def client(tmp_path):
     with TestClient(create_app(tmp_path / "app.db")) as client:

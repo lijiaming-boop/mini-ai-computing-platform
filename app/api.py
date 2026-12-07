@@ -1,10 +1,10 @@
 from typing import Annotated
 
-from fastapi import APIRouter, FastAPI, Path, Request
+from fastapi import APIRouter, FastAPI, Header, Path, Request
 from fastapi.responses import JSONResponse
 
 from .models import Node, Overview, Task, TaskCreate
-from .service import InvalidTransition, TaskNotFound, TaskService
+from .service import InvalidTransition, SubmissionConflict, TaskNotFound, TaskService
 from .storage import StorageBusy
 
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -14,8 +14,11 @@ def register_api(app: FastAPI, service: TaskService) -> None:
     router = APIRouter(prefix="/api")
 
     @router.post("/tasks", status_code=201)
-    def submit(request: TaskCreate) -> Task:
-        return service.submit(request)
+    def submit(
+        request: TaskCreate,
+        idempotency_key: Annotated[str | None, Header(pattern=r"^[A-Za-z0-9._:-]{1,128}$")] = None,
+    ) -> Task:
+        return service.submit(request, idempotency_key)
 
     @router.get("/overview")
     def overview() -> Overview:
@@ -48,5 +51,6 @@ def register_api(app: FastAPI, service: TaskService) -> None:
 
     app.add_exception_handler(TaskNotFound, error_response(404))
     app.add_exception_handler(InvalidTransition, error_response(409))
+    app.add_exception_handler(SubmissionConflict, error_response(409))
     app.add_exception_handler(StorageBusy, error_response(503))
     app.include_router(router)

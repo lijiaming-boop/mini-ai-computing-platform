@@ -56,8 +56,19 @@ def test_default_reopens_day_one_database(tmp_path, monkeypatch):
     assert config.database_path() == tmp_path / "platform.sqlite3"
     with TestClient(create_app(tmp_path / "app.db")) as client:
         saved = client.post("/api/tasks", json={"name": "legacy", "gpu_count": 2}).json()
+    # Restore the pre-idempotency schema before starting the newer application.
+    with closing(sqlite3.connect(tmp_path / "app.db")) as db:
+        db.execute("DROP INDEX tasks_submission")
+        db.execute("ALTER TABLE tasks DROP COLUMN submission_key")
     with TestClient(create_app()) as client:
         assert client.get("/api/tasks").json() == [saved]
+        payload = {"name": "new", "gpu_count": 4}
+        headers = {"Idempotency-Key": "after-upgrade"}
+        new = client.post("/api/tasks", json=payload, headers=headers).json()
+    with TestClient(create_app()) as client:
+        replay = client.post("/api/tasks", json=payload, headers=headers)
+        assert replay.status_code == 201 and replay.json() == new
+        assert client.get("/api/tasks").json() == [saved, new]
     assert not (tmp_path / "platform.sqlite3").exists()
 
 

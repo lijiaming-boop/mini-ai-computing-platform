@@ -84,6 +84,7 @@ const state = {
   connected: null,
   lastSyncAt: null,
   submitting: false,
+  pendingSubmission: null,
   pendingTaskIds: new Set(),
   highlightedTaskIds: new Set(),
   events: [],
@@ -158,7 +159,7 @@ async function apiRequest(path, options = {}, context = {}) {
   } catch {
     const isCreate = context.isCreate === true;
     const msg = isCreate
-      ? "无法连接后端服务，请检查服务进程。因提交请求无去重键，恢复连接后请先刷新任务列表确认是否已创建，再决定是否重试。"
+      ? "提交结果待确认。恢复连接后，可在当前页面用原参数重试。"
       : "无法连接后端服务，请检查服务是否已启动，恢复后将自动同步。";
     throw new ApiError(msg, { status: 0 });
   }
@@ -169,6 +170,9 @@ async function apiRequest(path, options = {}, context = {}) {
     : {};
 
   if (response.ok) {
+    if (context.isCreate && !Number.isInteger(body?.id)) {
+      throw new ApiError("未收到完整的任务记录，可在当前页面用原参数重试。");
+    }
     return { status: response.status, data: body };
   }
 
@@ -920,16 +924,23 @@ async function handleSubmit(event) {
   els.submitBtn.textContent = "提交中…";
 
   try {
+    const body = JSON.stringify(payload);
+    if (state.pendingSubmission?.body !== body) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const key = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+      state.pendingSubmission = { body, key };
+    }
     const { status, data: task } = await apiRequest(
       "/api/tasks",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": state.pendingSubmission.key },
+        body,
       },
       { rawGpu, isCreate: true }
     );
 
+    state.pendingSubmission = null;
     markHighlighted([task.id]);
 
     if (task.status === "RUNNING") {
@@ -943,7 +954,7 @@ async function handleSubmit(event) {
         "已分配",
         `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ 分配至 ${task.node_id} 运行`
       );
-    } else {
+    } else if (task.status === "QUEUED") {
       showFeedback(
         "warning",
         `HTTP ${status} · 任务 #${task.id}「${task.name}」已受理并排队（QUEUED）`,
@@ -954,6 +965,8 @@ async function handleSubmit(event) {
         "已排队",
         `提交任务 #${task.id}「${task.name}」（${task.gpu_count} 卡）→ 资源不足进入 QUEUED`
       );
+    } else {
+      showFeedback("success", `任务 #${task.id} 已受理，当前状态为 ${task.status}。`);
     }
 
     els.nameInput.value = "";

@@ -20,6 +20,19 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 如需独立演示库，可在启动前设置环境变量 `PLATFORM_DB_PATH`，相对路径以仓库根目录为基准。例如在 PowerShell 中执行 `$env:PLATFORM_DB_PATH = "data/demo.sqlite3"`，在 Bash 中执行 `export PLATFORM_DB_PATH=data/demo.sqlite3`。选用新文件可从空集群开始演示。重启时使用同一文件，服务会校验已保存的任务与节点占用，并按原任务 ID 接续队列。
 
+## 多副本运行
+
+为这个模拟集群准备一个 PostgreSQL 数据库，给应用账号授予目标 schema 的建表、建索引和读写权限。所有 API 副本使用同一主库、同一 schema 和相同的节点容量配置。在每个副本设置 `PLATFORM_DATABASE_URL` 后启动同一条 Uvicorn 命令。PowerShell 示例使用本机已配置认证的账号。
+
+```powershell
+$env:PLATFORM_DATABASE_URL = "postgresql://scheduler@localhost/platform"
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+在第二个终端设置相同的变量，改用 `--port 8001` 即可向两个独立进程交替发送请求。跨主机部署时将地址指向同一个可写 PostgreSQL 服务。连接失败会报告错误。首次连接空库会创建空集群。从已有 SQLite 集群切换时，需先停止旧服务写入，迁移任务、提交去重键及 ID 序列，再让所有副本统一接流量。
+
+`POST /api/tasks` 接受可选的 `Idempotency-Key` 请求头，可用 UUID。一次逻辑提交及其重试应使用同一个键。相同键和相同参数返回原 ID 的当前任务记录；更换参数会返回 409。省略键时每次请求都创建新任务。页面在当前页面内重试相同提交时会复用键，成功后再次提交则创建新任务。完成和取消按任务 ID 去重，终态动作可直接重试。
+
 ### 页面验收
 
 | 在空集群中依次操作 | 页面应显示的结果 |
@@ -36,8 +49,8 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ### 架构与技术栈
 
 - **页面与接口**　一个 FastAPI 进程提供原生 HTML、CSS、JavaScript 和七个 JSON 接口。表单通过同源 HTTP 请求提交，页面随后用一次 `GET /api/overview` 同步更新任务表和节点卡片。
-- **任务与调度**　Pydantic 校验名称和 GPU 数量。任务服务在一个 `BEGIN IMMEDIATE` 事务内更新状态并调度。纯函数按持久化 ID 的入队顺序扫描，对每个任务选择分配后余量最少的节点，平局按节点名排序。
-- **存储**　SQLite 的 `tasks` 表保存状态、节点与 UTC 时间戳。节点用量由当前运行任务汇总。总览在同一读事务中读取任务和余量。依赖版本见 [requirements.txt](requirements.txt)。
+- **任务与调度**　任务服务在一个写事务内更新状态并调度。本地 SQLite 使用 `BEGIN IMMEDIATE`，多副本通过 PostgreSQL 事务级 advisory lock 协调。调度器按入队顺序扫描，对每个任务选择分配后余量最少的节点，平局按节点名排序。
+- **存储**　任务表保存状态、节点、提交键与 UTC 时间戳。节点用量由当前运行任务汇总。总览在同一快照中读取任务和余量。[依赖版本](requirements.txt)
 
 ### 运行测试
 
@@ -47,9 +60,11 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 python -m pytest -q
 ```
 
+运行跨进程用例时，先将 `TEST_DATABASE_URL` 设为 PostgreSQL **测试库**的连接 URL，再执行同一命令。测试账号需要能创建临时 schema 和终止自己的数据库会话。测试会启动两个 Uvicorn 进程，在独立 schema 中验证争卡、重试、冲突、快照和连接中断回滚，并在结束后清理该 schema。未设置该变量时，pytest 跳过 PostgreSQL 用例。
+
 ### 已知限制
 
-当前交付模拟两台固定节点的六张 GPU，任务只能在单个节点上运行，结束时间由用户手动决定。队首放不下时，小任务可以先运行，持续到来的小任务可能延长大任务的等待时间。提交请求没有去重键，遇到连接中断时应先刷新任务列表再决定是否重试。
+当前交付模拟两台固定节点的六张 GPU，任务只能在单个节点上运行，结束时间由用户手动决定。队首放不下时，小任务可以先运行，持续到来的小任务可能延长大任务的等待时间。多副本可以并发提供查询，同一集群的分配和释放按事务串行提交。
 
 ### 项目文档
 
