@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU 任务管理 · Mini AI Computing Platform</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>GPU 任务管理</h1>
+      <button type="button" id="refresh">刷新总览</button>
+    </header>
+
+    <section aria-labelledby="cluster-heading">
+      <h2 id="cluster-heading">计算节点</h2>
+      <div id="nodes" class="nodes"></div>
+    </section>
+
+    <section aria-labelledby="submit-heading">
+      <h2 id="submit-heading">提交任务</h2>
+      <form id="submit-task" novalidate>
+        <label>任务名称<input name="name" required autocomplete="off"></label>
+        <label>GPU 数量（1–4）<input name="gpu_count" type="number" min="1" max="4" step="1" value="1" required></label>
+        <button class="primary" type="submit">提交任务</button>
+      </form>
+      <p id="feedback" role="status"></p>
+    </section>
+
+    <section aria-labelledby="tasks-heading">
+      <h2 id="tasks-heading">任务列表</h2>
+      <p id="read-error" role="alert"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>名称</th><th>GPU</th><th>状态</th><th>当前节点</th><th>操作</th></tr></thead>
+          <tbody id="tasks"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
