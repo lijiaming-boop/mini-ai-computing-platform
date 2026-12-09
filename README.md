@@ -108,7 +108,7 @@ python -m pytest -q -s tests/test_scheduler_workloads.py
 
 ### 项目文档
 
-[需求与验收场景](docs/REQUIREMENTS.md) · [最终决策](docs/DECISIONS.md) · [架构、数据流与接口](docs/ARCHITECTURE.md) · [开发计划](docs/DEVELOPMENT_PLAN.md) · [AI 工具使用说明](docs/AI_USAGE.md)
+[需求与验收场景](docs/REQUIREMENTS.md) · [最终决策](docs/DECISIONS.md) · [架构、数据流与接口](docs/ARCHITECTURE.md) · [讲解：边界、调度与并发](docs/WALKTHROUGH.md) · [开发计划](docs/DEVELOPMENT_PLAN.md) · [AI 工具使用说明](docs/AI_USAGE.md)
 
 **关键评审与验证记录**　[PR #1 功能整合](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/1) · [PR #2 架构文档对齐](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/2)
 
