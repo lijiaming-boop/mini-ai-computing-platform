@@ -2091,38 +2091,47 @@ async function handleSubmit(event) {
   }
 }
 
+function syncDetailActionButtons() {
+  const pending = state.pendingTaskIds.has(state.activeDetailTaskId);
+  for (const group of [els.detailPrimaryActions, els.detailDebugActions]) {
+    for (const button of group.children) button.disabled = pending;
+  }
+}
+
 async function performTaskAction(task, action, { fromDialog = false } = {}) {
   const actionLabel = action === "complete" ? "完成" : "取消";
   state.pendingTaskIds.add(task.id);
+  syncDetailActionButtons();
   if (state.overview) renderTasks(state.overview);
 
   try {
-    const { status, data: updated } = await apiRequest(`/api/tasks/${task.id}/${action}`, { method: "POST" });
-
-    const synced = await refreshOverview({ source: "mutation" });
+    const { status, data: updated, headers } = await apiRequest(`/api/tasks/${task.id}/${action}`, { method: "POST" });
+    if (state.taskMap.has(updated.id)) {
+      state.taskMap.set(updated.id, updated);
+      if (state.activeDetailTaskId === updated.id) renderTaskDetailContent(updated);
+    }
+    await refreshOverview({ source: "mutation" });
     broadcastMutation();
-    const promoted = synced?.diff?.promoted || [];
-
-    const backfillSummary = promoted.length
-      ? `自动补位：${promoted.map((t) => `#${t.id}「${t.name}」→ ${t.node_id}(${t.gpu_count}卡)`).join("，")}`
-      : "";
-
-    const isIdempotent = task.status === updated.status;
-    const title = updated.job_name
-      ? `任务 #${updated.id} · ${STATUS_LABELS[updated.status]}`
+    const previous = headers.get("Task-Previous-Status");
+    const startedIds = headers.get("Task-Started-Ids");
+    const started = (startedIds || "").split(",").filter(Boolean).map(id => {
+      const task = state.taskMap.get(Number(id));
+      if (task?.node_id) return `${taskLabel(task)} → ${task.node_id}（${task.gpu_count} 卡）`;
+      return taskLabel(task) || `#${id}`;
+    });
+    const backfillSummary = started.length ? `本次自动补位：${started.join("，")}。` : "";
+    const isIdempotent = previous === updated.status;
+    const title = !previous
+      ? `任务 #${updated.id} · ${STATUS_LABELS[updated.status] || updated.status}`
       : isIdempotent
       ? `HTTP ${status} · 任务 #${updated.id} 已处于 ${updated.status}（幂等返回原记录）`
       : `HTTP ${status} · 任务 #${updated.id}「${updated.name}」已${actionLabel}（${updated.status}）`;
 
-    const detail = updated.job_name
-      ? (updated.message || "")
-      : backfillSummary
-      ? `${backfillSummary}。节点余量已实时更新。`
-      : isIdempotent
-      ? "原终态与时间戳保持不变，未重复释放其他任务的 GPU。"
-      : task.status === "RUNNING"
-      ? "已释放占用的 GPU 并尝试重调度等待队列。"
-      : "已退出等待队列，未影响运行中节点的占用。";
+    let detail = updated.message || "";
+    if (isIdempotent) detail = "此次重试返回原终态记录。";
+    else if (previous === "RUNNING") detail = `已释放 ${updated.gpu_count} 张 GPU。`;
+    else if (previous === "QUEUED") detail = "任务在排队期间取消。";
+    detail += backfillSummary;
 
     showFeedback("success", title, detail);
     pushEvent(
@@ -2133,9 +2142,8 @@ async function performTaskAction(task, action, { fromDialog = false } = {}) {
         : `任务 #${updated.id}「${updated.name}」→ ${updated.status}`
     );
 
-    if (fromDialog && state.activeDetailTaskId === updated.id) {
+    if (fromDialog && state.activeDetailTaskId === updated.id && state.taskMap.has(updated.id)) {
       showDetailFeedback("success", `${title}${detail ? ` · ${detail}` : ""}`);
-      renderTaskDetailContent(state.taskMap.get(updated.id) || updated);
     }
   } catch (error) {
     showFeedback("error", `对任务 #${task.id} 执行${actionLabel}失败 · ${error.message}`);
@@ -2144,10 +2152,11 @@ async function performTaskAction(task, action, { fromDialog = false } = {}) {
       error.status === 409 ? "状态冲突" : error.status === 404 ? "未找到" : "操作失败",
       `对任务 #${task.id} 执行${actionLabel}失败：${error.message}`
     );
-    if (fromDialog) showDetailFeedback("error", error.message);
+    if (fromDialog && state.activeDetailTaskId === task.id) showDetailFeedback("error", error.message);
     await refreshOverview({ source: "mutation" });
   } finally {
     state.pendingTaskIds.delete(task.id);
+    syncDetailActionButtons();
     if (state.overview) renderTasks(state.overview);
   }
 }

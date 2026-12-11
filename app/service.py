@@ -1,9 +1,10 @@
 from pathlib import Path
+from typing import NamedTuple
 
 from . import storage
 from .config import NODE_CAPACITIES
 from .models import Overview, SimulationNode, Task, TaskCreate, TaskStatus
-from .scheduler import SchedulingPolicy, plan_allocations
+from .scheduler import Placement, SchedulingPolicy, plan_allocations
 
 
 class TaskNotFound(Exception):
@@ -16,6 +17,12 @@ class InvalidTransition(Exception):
 
 class SubmissionConflict(Exception):
     pass
+
+
+class FinishResult(NamedTuple):
+    task: Task
+    previous_status: TaskStatus
+    placements: list[Placement]
 
 
 def require_task(db: storage.Connection, task_id: int) -> Task:
@@ -35,12 +42,13 @@ class TaskService:
         with storage.transaction(self.database, write=True) as db:
             self.schedule(db)
 
-    def schedule(self, db: storage.Connection) -> None:
+    def schedule(self, db: storage.Connection) -> list[Placement]:
         placements = plan_allocations(
             storage.queue(db), storage.free_gpu_ids(db), NODE_CAPACITIES, self.policy
         )
         for task_id, node, gpu_ids in placements:
             storage.allocate(db, task_id, node, gpu_ids)
+        return placements
 
     def submit(self, request: TaskCreate, key: str | None = None) -> Task:
         with storage.transaction(self.database, write=True) as db:
@@ -54,12 +62,12 @@ class TaskService:
             self.schedule(db)
             return require_task(db, task_id)
 
-    def finish(self, task_id: int, *, cancel: bool) -> Task:
+    def finish(self, task_id: int, *, cancel: bool) -> FinishResult:
         target = TaskStatus.CANCELED if cancel else TaskStatus.COMPLETED
         with storage.transaction(self.database, write=True) as db:
             task = require_task(db, task_id)
             if task.status == target:
-                return task
+                return FinishResult(task, task.status, [])
             allowed = task.status == TaskStatus.RUNNING or (
                 task.status == TaskStatus.QUEUED and target == TaskStatus.CANCELED
             )
@@ -67,8 +75,8 @@ class TaskService:
                 raise InvalidTransition(f"任务 #{task_id} 当前为 {task.status}，无法转为 {target}。")
             storage.finish(db, task, target)
             # Removing a queued head can also unblock a FIFO queue or release a reservation.
-            self.schedule(db)
-            return require_task(db, task_id)
+            placements = self.schedule(db)
+            return FinishResult(require_task(db, task_id), task.status, placements)
 
     def overview(self) -> Overview:
         with storage.transaction(self.database) as db:
