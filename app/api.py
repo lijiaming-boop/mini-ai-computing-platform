@@ -1,14 +1,14 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Header, Path, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, Path, Request, Response
 from fastapi.responses import JSONResponse
 from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import HTTPError
 
 from .kubernetes_service import KubernetesTaskService
 from .models import ClusterOverview, ClusterTask, Node, Overview, SimulationNode, Task, TaskCreate
-from .service import InvalidTransition, SubmissionConflict, TaskNotFound, TaskService
+from .service import FinishResult, InvalidTransition, SubmissionConflict, TaskNotFound, TaskService
 from .storage import StorageBusy
 
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -49,13 +49,21 @@ def register_api(app: FastAPI) -> None:
     def task(id: TaskId, service: Service) -> TaskResponse:
         return service.task(id)
 
+    def finish_task(id: int, service: Service, response: Response, *, cancel: bool) -> TaskResponse:
+        result = service.finish(id, cancel=cancel)
+        if isinstance(result, FinishResult):
+            response.headers["Task-Previous-Status"] = result.previous_status.value
+            response.headers["Task-Started-Ids"] = ",".join(str(p.task_id) for p in result.placements)
+            return result.task
+        return result
+
     @router.post("/tasks/{id}/complete")
-    def complete(id: TaskId, service: Service) -> TaskResponse:
-        return service.finish(id, cancel=False)
+    def complete(id: TaskId, service: Service, response: Response) -> TaskResponse:
+        return finish_task(id, service, response, cancel=False)
 
     @router.post("/tasks/{id}/cancel")
-    def cancel(id: TaskId, service: Service) -> TaskResponse:
-        return service.finish(id, cancel=True)
+    def cancel(id: TaskId, service: Service, response: Response) -> TaskResponse:
+        return finish_task(id, service, response, cancel=True)
 
     def error_response(status: int):
         async def handler(request: Request, exc: Exception) -> JSONResponse:
