@@ -188,7 +188,7 @@ app/
   service.py、storage.py、scheduler.py
   kubernetes_service.py
   static/
-    index.html、app.js、scheduler-model.js、styles.css
+    index.html、app.js、console-ui.js、cluster-view.js、task-view.js、scheduler-model.js、styles.css
 deploy/kubernetes/       API Deployment、Service、RBAC 与 Kustomize
 examples/kubernetes/     单卡 Job 示例
 tests/                   API、并发、多副本、恢复、调度、集群和页面验收
