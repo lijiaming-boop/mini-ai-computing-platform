@@ -9,6 +9,7 @@ from .scheduler import SchedulingPolicy
 class TaskStatus(StrEnum):
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
+    FINISHING = "FINISHING"
     COMPLETED = "COMPLETED"
     CANCELED = "CANCELED"
     CANCELING = "CANCELING"

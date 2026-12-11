@@ -215,7 +215,12 @@ def test_cancel_waits_for_controller_and_pods_and_rechecks_conflicts(cluster):
         expect("GET", path, job)
         expect("GET", PODS, {"items": pods})
 
+    def record_start(body, _headers):
+        job["metadata"]["annotations"].update(body["metadata"]["annotations"])
+        return job
+
     read([running])
+    expect("PATCH", path, record_start)
     active = api.get(url).json()
     assert (active["status"], active["node_id"]) == ("RUNNING", "worker-23")
     read([running])
