@@ -46,8 +46,7 @@ def create_app(db_path: Path | None = None, *, policy: SchedulingPolicy | str | 
 
     @app.get("/readyz", include_in_schema=False, status_code=204)
     def ready(request: Request) -> Response:
-        if backend == "kubernetes":
-            request.app.state.service.check_ready()
+        request.app.state.service.check_ready()
         return Response(status_code=204)
 
     @app.get("/", include_in_schema=False)

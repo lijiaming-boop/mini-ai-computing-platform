@@ -254,8 +254,19 @@ def test_cancel_waits_for_controller_and_pods_and_rechecks_conflicts(cluster):
 
 def test_foreign_job_is_untouched_and_cluster_errors_surface(cluster):
     api, expect = cluster
+    namespace_path = "/api/v1/namespaces/mini-ai"
+    namespace = {"metadata": {"name": "mini-ai"}}
+    expect("GET", namespace_path, namespace)
     expect("GET", JOBS, {"items": []})
+    expect("GET", "/api/v1/pods", {"items": []})
+    expect("GET", "/api/v1/nodes", {"items": []})
+    for _ in range(3):  # Job create, get and patch reviews
+        expect(
+            "POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            lambda body, _headers: {**body, "status": {"allowed": True}}, 201,
+        )
     assert api.get("/readyz").status_code == 204
+    expect("GET", namespace_path, namespace)
     expect("GET", JOBS, {}, 403)
     assert api.get("/readyz").status_code == 503
     expect("GET", JOBS + "/mini-ai-12", {"metadata": {"name": "mini-ai-12"}})

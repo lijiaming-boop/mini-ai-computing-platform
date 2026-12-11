@@ -245,13 +245,32 @@ class KubernetesTaskService:
     def __init__(self, api: client.ApiClient, settings: JobSettings):
         self.batch = client.BatchV1Api(api)
         self.core = client.CoreV1Api(api)
+        self.authorization = client.AuthorizationV1Api(api)
         self.settings = settings
         self.namespace = settings.namespace
 
     def check_ready(self) -> None:
+        namespace = self.core.read_namespace(self.namespace, _request_timeout=TIMEOUT)
+        if namespace.metadata.deletion_timestamp is not None:
+            raise ApiException(status=503, reason="Job namespace is terminating")
         self.batch.list_namespaced_job(
             self.namespace, limit=1, label_selector=SELECTOR, _request_timeout=TIMEOUT
         )
+        self.core.list_pod_for_all_namespaces(limit=1, _request_timeout=TIMEOUT)
+        self.core.list_node(limit=1, _request_timeout=TIMEOUT)
+        for verb in ("create", "get", "patch"):
+            review = self.authorization.create_self_subject_access_review(
+                {
+                    "apiVersion": "authorization.k8s.io/v1",
+                    "kind": "SelfSubjectAccessReview",
+                    "spec": {"resourceAttributes": {
+                        "namespace": self.namespace, "group": "batch", "resource": "jobs", "verb": verb,
+                    }},
+                },
+                _request_timeout=TIMEOUT,
+            )
+            if not review.status.allowed:
+                raise ApiException(status=403, reason=f"Cannot {verb} Jobs in {self.namespace}")
 
     def _read_job(self, task_id: int) -> client.V1Job:
         try:

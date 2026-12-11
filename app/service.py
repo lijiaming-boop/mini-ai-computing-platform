@@ -1,5 +1,8 @@
+import sqlite3
 from pathlib import Path
 from typing import NamedTuple
+
+import psycopg
 
 from . import storage
 from .config import NODE_CAPACITIES
@@ -41,6 +44,14 @@ class TaskService:
         storage.initialize(self.database)
         with storage.transaction(self.database, write=True) as db:
             self.schedule(db)
+
+    def check_ready(self) -> None:
+        try:
+            with storage.transaction(self.database, write=True) as db:
+                db.execute("UPDATE tasks SET status = status WHERE 1 = 0")
+                storage.nodes(db, self.policy)
+        except (sqlite3.DatabaseError, psycopg.DatabaseError) as exc:
+            raise storage.StorageBusy("任务存储暂不可用。") from exc
 
     def schedule(self, db: storage.Connection) -> list[Placement]:
         placements = plan_allocations(

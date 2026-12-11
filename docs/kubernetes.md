@@ -31,6 +31,8 @@
 
 打开 [GPU 控制台](http://127.0.0.1:8000/)。API Pod 使用自己的 ServiceAccount，Job 写权限仅在任务命名空间授予。统计整台节点的 GPU 申请量需要列出全局的 Node 和 Pod。任务容器独立运行，关闭 ServiceAccount 令牌自动挂载。
 
+`/readyz` 按名称读取任务命名空间，命名空间不存在或正在删除时返回 503。它还分别查询该命名空间的 Job 和集群范围的 Pod、Node，每次最多读取一条，并通过 `SelfSubjectAccessReview` 确认当前身份对任务命名空间中的 Job 具有 `create`、`get` 和 `patch` 权限。全部检查通过后返回 204。自定义任务命名空间时，将 ClusterRole 中 `namespaces` 规则的 `resourceNames` 改为目标名称。
+
 ## 验收一张 GPU
 
 端口转发运行时，在另一 PowerShell 终端提交一张卡的任务。返回的 `id` 可用于查询 API，`job_name` 可直接用于查询 Kubernetes。
