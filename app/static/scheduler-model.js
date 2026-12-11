@@ -44,6 +44,10 @@
     return values.reduce((acc, v) => acc + v, 0);
   }
 
+  function compareTaskIds(a, b) {
+    return Number(BigInt(a.id) - BigInt(b.id));
+  }
+
   /** Mirror of app/scheduler.py best_fit for a single task: min (leftover, node_id). */
   function bestFitNode(freeByNode, count) {
     let best = null;
@@ -105,7 +109,7 @@
     for (const node of nodes) {
       const running = tasks
         .filter((t) => t.status === "RUNNING" && t.node_id === node.node_id)
-        .sort((a, b) => a.id - b.id);
+        .sort(compareTaskIds);
       const byId = new Map(running.map((t) => [t.id, t]));
       const prev = (prevLayout && prevLayout[node.node_id]) || [];
       const slots = new Array(node.capacity).fill(null);
@@ -180,7 +184,7 @@
 
     const runningTasks = tasks
       .filter((t) => t.status === "RUNNING")
-      .sort((a, b) => a.id - b.id);
+      .sort(compareTaskIds);
 
     for (const task of runningTasks) {
       const ns = nodeState.get(task.node_id);
@@ -230,7 +234,7 @@
     const queue = tasks
       .filter((t) => t.status === "QUEUED")
       .concat(extraTasks)
-      .sort((a, b) => a.id - b.id);
+      .sort(compareTaskIds);
     const maxCapacity = nodes.reduce((m, n) => Math.max(m, n.capacity), 0);
 
     queue.forEach((task, idx) => {
@@ -330,9 +334,9 @@
     const totalFree = sum(nodes.map((n) => n.free));
     const maxFree = nodes.reduce((m, n) => Math.max(m, n.free), 0);
     const maxCapacity = nodes.reduce((m, n) => Math.max(m, n.capacity), 0);
-    const queuedOrdered = tasks.filter((t) => t.status === "QUEUED").sort((a, b) => a.id - b.id);
-    const ahead = queuedOrdered.filter((t) => t.id < task.id);
-    const behindSmaller = queuedOrdered.filter((t) => t.id > task.id && t.gpu_count < need);
+    const queued = tasks.filter((t) => t.status === "QUEUED");
+    const ahead = queued.filter((t) => compareTaskIds(t, task) < 0);
+    const behindSmaller = queued.filter((t) => compareTaskIds(t, task) > 0 && t.gpu_count < need);
 
     let code;
     let label;
@@ -365,7 +369,7 @@
         deficit: Math.max(0, need - n.free),
         running: tasks
           .filter((t) => t.status === "RUNNING" && t.node_id === n.node_id)
-          .sort((a, b) => a.id - b.id),
+          .sort(compareTaskIds),
       }))
       .sort((a, b) => a.deficit - b.deficit || (a.node.node_id < b.node.node_id ? -1 : 1));
     const closest = candidates[0] || null;
@@ -439,7 +443,6 @@
   }
 
   const SORT_GETTERS = {
-    id: (t) => t.id,
     name: (t) => t.name,
     gpu: (t) => t.gpu_count,
     status: (t) => STATUS_ORDER[t.status] ?? 9,
@@ -486,26 +489,28 @@
       return matchesQuery(task, q);
     });
 
-    const getter = SORT_GETTERS[sortKey] || SORT_GETTERS.id;
+    const getter = SORT_GETTERS[sortKey];
     const dir = sortDir === "desc" ? -1 : 1;
+    if (!getter) return visible.sort((a, b) => compareTaskIds(a, b) * dir);
     const keyed = visible.map((task) => ({ task, key: getter(task, ctx) }));
     keyed.sort((a, b) => {
       const aNull = a.key === null || a.key === undefined;
       const bNull = b.key === null || b.key === undefined;
       if (aNull || bNull) {
-        if (aNull && bNull) return a.task.id - b.task.id;
+        if (aNull && bNull) return compareTaskIds(a.task, b.task);
         return aNull ? 1 : -1; // empty values always last
       }
       let cmp;
       if (typeof a.key === "string") cmp = a.key.localeCompare(b.key, "zh-CN");
       else cmp = a.key - b.key;
-      return cmp !== 0 ? cmp * dir : a.task.id - b.task.id;
+      return cmp !== 0 ? cmp * dir : compareTaskIds(a.task, b.task);
     });
     return keyed.map((k) => k.task);
   }
 
   return {
     STATUS_ORDER,
+    compareTaskIds,
     toMs,
     median,
     bestFitNode,

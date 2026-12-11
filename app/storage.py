@@ -39,7 +39,7 @@ CREATE_ALLOCATIONS = """
 CREATE TABLE gpu_allocations (
     node_id TEXT NOT NULL,
     gpu_id INTEGER NOT NULL CHECK (gpu_id >= 0),
-    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    task_id BIGINT NOT NULL REFERENCES tasks(id),
     PRIMARY KEY (node_id, gpu_id)
 )
 """
@@ -49,8 +49,17 @@ class StorageBusy(Exception):
     pass
 
 
-def now() -> str:
-    return datetime.now(UTC).isoformat()
+def task_timestamp(db: Connection, task_id: int | None = None) -> str:
+    if isinstance(db, sqlite3.Connection):
+        return datetime.now(UTC).isoformat()
+    # Older replicas may have recorded a task's creation or start ahead of the database clock.
+    row = db.execute("""
+        SELECT GREATEST(clock_timestamp(), (
+            SELECT GREATEST(created_at::timestamptz, started_at::timestamptz)
+            FROM tasks WHERE id = %s
+        )) AS event_time
+    """, (task_id,)).fetchone()
+    return row["event_time"].astimezone(UTC).isoformat()
 
 
 @contextmanager
@@ -59,6 +68,7 @@ def transaction(database: Path | str, *, write: bool = False, allow_create: bool
         try:
             with psycopg.connect(
                 database, row_factory=dict_row, connect_timeout=3, target_session_attrs="read-write",
+                client_encoding="UTF8",
             ) as db:
                 # A writer must see commits made while it waited for the lock.
                 db.isolation_level = (
@@ -176,11 +186,14 @@ def initialize(database: Path | str) -> None:
         with transaction(database, write=True) as db:
             create_schema(db)
             check_task_recovery(db)
-            has_allocations = db.execute(
-                "SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'gpu_allocations'"
-            ).fetchone()
-            if not has_allocations:
+            allocation_id = db.execute("""
+                SELECT data_type FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = 'gpu_allocations' AND column_name = 'task_id'
+            """).fetchone()
+            if allocation_id is None:
                 migrate_gpu_allocations(db)
+            elif allocation_id["data_type"] == "integer":
+                db.execute("ALTER TABLE gpu_allocations ALTER COLUMN task_id TYPE BIGINT")
             check_allocations(db)
         return
 
@@ -261,7 +274,7 @@ def enqueue(db: Connection, request: TaskCreate, key: str | None = None) -> int:
     row = execute(
         db,
         "INSERT INTO tasks (name, gpu_count, created_at, submission_key) VALUES (%s, %s, %s, %s) RETURNING id",
-        (request.name, request.gpu_count, now(), key),
+        (request.name, request.gpu_count, task_timestamp(db), key),
     ).fetchone()
     return row["id"]
 
@@ -282,7 +295,7 @@ def allocate(db: Connection, task_id: int, node: str, gpu_ids: tuple[int, ...]) 
     updated = execute(
         db,
         "UPDATE tasks SET status = 'RUNNING', node_id = %s, started_at = %s "
-        "WHERE id = %s AND status = 'QUEUED'", (node, now(), task_id),
+        "WHERE id = %s AND status = 'QUEUED'", (node, task_timestamp(db, task_id), task_id),
     )
     if updated.rowcount != 1:
         raise RuntimeError(f"Task {task_id} left the queue during allocation")
@@ -293,7 +306,7 @@ def finish(db: Connection, previous: Task, target: TaskStatus) -> None:
     updated = execute(
         db,
         "UPDATE tasks SET status = %s, node_id = NULL, finished_at = %s WHERE id = %s AND status = %s",
-        (target, now(), previous.id, previous.status),
+        (target, task_timestamp(db, previous.id), previous.id, previous.status),
     )
     if updated.rowcount != 1:
         raise RuntimeError(f"Task {previous.id} changed during transition")
