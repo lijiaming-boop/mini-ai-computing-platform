@@ -228,7 +228,6 @@ const state = {
   explanations: new Map(),
   runtime: null,
   sim: null,
-  modelNow: null,
   slotLayout: loadJSON(sessionStore, LAYOUT_KEY, null),
   changedSlots: new Set(),
 
@@ -322,8 +321,7 @@ function formatClock(date = new Date()) {
 }
 
 function formatClockMs(ms) {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
-  return formatClock(new Date(ms - state.clockSkewMs));
+  return Number.isFinite(ms) ? formatClock(new Date(ms)) : "—";
 }
 
 function formatTimestamp(isoString) {
@@ -599,7 +597,6 @@ function computeModel() {
     slotLayout: state.slotLayout,
     policy: overview.scheduling_policy,
   });
-  state.modelNow = now;
 }
 
 function live(kind, taskId, className = "") {
@@ -622,12 +619,14 @@ function liveProgress(taskId, className = "mini-progress") {
 
 function applyProgress(fill, taskId) {
   const info = state.sim?.running.get(taskId);
-  fill.style.width = `${Math.round((info?.progress ?? 0) * 100)}%`;
+  const now = nowMs();
+  const progress = info && now > info.start ? Math.min(1, (now - info.start) / (info.estEnd - info.start)) : 0;
+  fill.style.width = `${Math.round(progress * 100)}%`;
   fill.classList.toggle("is-overdue", Boolean(info?.overdue));
 }
 
 function liveText(kind, id) {
-  const now = state.modelNow ?? nowMs();
+  const now = nowMs();
   const task = id !== undefined ? state.taskMap.get(id) : undefined;
   const sim = state.sim;
   switch (kind) {
@@ -638,8 +637,9 @@ function liveText(kind, id) {
     case "eta-wait": {
       const q = sim?.queued.get(id);
       if (!q) return "—";
-      if (q.impossible || q.estWait === null) return "无法估算";
-      return q.estWait < 1000 ? "即将开始" : `约 ${fmt(q.estWait)}`;
+      if (q.estStart === null) return "无法估算";
+      const wait = q.estStart - now;
+      return wait < 1000 ? "即将开始" : `约 ${fmt(wait)}`;
     }
     case "eta-start": {
       const q = sim?.queued.get(id);
@@ -648,12 +648,13 @@ function liveText(kind, id) {
     case "remaining": {
       const r = sim?.running.get(id);
       if (!r) return "—";
-      return r.overdue ? `已超出预估，暂按约 ${fmt(r.remaining)}` : `约 ${fmt(r.remaining)}`;
+      const remaining = fmt(r.estEnd - now);
+      return r.overdue ? `已超出预估，暂按约 ${remaining}` : `约 ${remaining}`;
     }
     case "remaining-short": {
       const r = sim?.running.get(id);
       if (!r) return "";
-      return r.overdue ? "超出预估" : `剩 ${fmt(r.remaining)}`;
+      return r.overdue ? "超出预估" : `剩 ${fmt(r.estEnd - now)}`;
     }
     case "est-end": {
       const r = sim?.running.get(id);
@@ -791,28 +792,28 @@ function renderSubmitPreview() {
   const sim = M.simulateSchedule({
     tasks,
     nodes,
-    now: nowMs(),
-    runtime: state.runtime || M.buildRuntimeModel(tasks, prefs.defaultRuntimeMs),
+    now: state.sim.now,
+    runtime: state.runtime,
     slotLayout: state.slotLayout,
     policy,
     extraTasks: [{ id: VIRTUAL_TASK_ID, name: "新任务", gpu_count: count, status: "QUEUED" }],
   });
   const q = sim.queued.get(VIRTUAL_TASK_ID);
   const queuedCount = tasks.filter((t) => t.status === "QUEUED").length;
-  const eta =
-    q && q.estWait !== null
-      ? ` 预计排在第 ${q.rank} 位，等待约 ${fmt(q.estWait)}（≈ ${formatClockMs(q.estStart)} 在 ${q.node} 启动，${confidenceLevel().text}）。`
-      : queuedCount
-      ? ` 将排在 ${queuedCount} 个任务之后。`
-      : "";
-
   box.classList.add("is-queued");
   box.textContent =
     maxSingleFree >= count
-      ? `当前调度策略优先保障前序任务，本次提交预计排队。${eta}`
+      ? "当前调度策略优先保障前序任务，本次提交预计排队。"
       : totalFree >= count
-      ? `单节点资源不足（碎片化）· 集群共空闲 ${totalFree} 卡，但最大单节点仅剩 ${maxSingleFree} 卡，无法单节点承接 ${count} 卡；提交后将进入 QUEUED。${eta}`
-      : `资源不足将排队 · 当前最大单节点空闲 ${maxSingleFree} 卡（集群总空闲 ${totalFree} 卡）；提交后将进入 QUEUED，待资源释放自动补位。${eta}`;
+      ? `单节点资源不足（碎片化）· 集群共空闲 ${totalFree} 卡，但最大单节点仅剩 ${maxSingleFree} 卡，无法单节点承接 ${count} 卡；提交后将进入 QUEUED。`
+      : `资源不足将排队 · 当前最大单节点空闲 ${maxSingleFree} 卡（集群总空闲 ${totalFree} 卡）；提交后将进入 QUEUED，待资源释放自动补位。`;
+  if (q && q.estStart !== null) {
+    const wait = el("time", "", fmt(q.estStart - nowMs()));
+    wait.dateTime = new Date(q.estStart).toISOString();
+    box.append(` 预计排在第 ${q.rank} 位，等待约 `, wait, `（≈ ${formatClockMs(q.estStart)} 在 ${q.node} 启动，${confidenceLevel().text}）。`);
+  } else if (queuedCount) {
+    box.append(` 将排在 ${queuedCount} 个任务之后。`);
+  }
 }
 
 /* -------------------- KPI Cards -------------------- */
@@ -893,7 +894,7 @@ function renderUtilRing(overview) {
   // One arc per node so the ring also shows where the load sits.
   let offset = 0;
   nodes.forEach((node, idx) => {
-    if (!node.used) return;
+    if (!node.used || !cap) return;
     const len = (node.used / cap) * c;
     svg.append(
       svgEl("circle", {
@@ -986,10 +987,10 @@ function renderSparkline() {
   const t0 = data[0].t;
   const t1 = data.at(-1).t;
   const span = Math.max(t1 - t0, 1);
-  const maxQ = Math.max(1, ...data.map((d) => d.queued));
+  const maxQ = Math.max(...data.map((d) => d.queued));
   const x = (t) => ((t - t0) / span) * w;
   const yU = (u) => h - 4 - u * (h - 8);
-  const yQ = (q) => h - 4 - (q / maxQ) * (h - 8);
+  const yQ = (q) => h - 4 - (q / (maxQ || 1)) * (h - 8);
 
   const utilPts = data.map((d) => `${x(d.t).toFixed(1)},${yU(d.util).toFixed(1)}`);
   let queuePath = `M${x(data[0].t).toFixed(1)},${yQ(data[0].queued).toFixed(1)}`;
@@ -1026,6 +1027,10 @@ function nextProjectedBySlot() {
 
 function buildNodeCard(node, nextBySlot) {
   const tasks = state.overview.tasks;
+  const policy = state.overview.scheduling_policy;
+  const reservation = policy === "fair_backfill" && node.available_to_new < node.free
+    ? tasks.find((task) => task.status === "QUEUED")
+    : null;
   const runningOnNode = tasks
     .filter((t) => t.status === "RUNNING" && t.node_id === node.node_id)
     .sort(M.compareTaskIds);
@@ -1092,21 +1097,24 @@ function buildNodeCard(node, nextBySlot) {
       meta.append(live("runtime", task.id), el("span", "dot-sep", "·"), live("remaining-short", task.id));
       slot.append(head, el("span", "gpu-slot-label", task.name), meta, liveProgress(task.id, "slot-progress"));
       if (nextTask) {
-        slot.append(el("span", "gpu-slot-next", `接续 #${nextTask.id} ${nextTask.name}`));
+        slot.append(el("span", "gpu-slot-next", `预计接续 #${nextTask.id} ${nextTask.name}`));
       }
     } else {
       slot = el("div", "gpu-slot is-free");
       const head = el("span", "gpu-slot-head");
       head.append(el("span", "gpu-slot-index", `GPU ${idx}`));
-      slot.append(head, el("span", "gpu-slot-label", "空闲可用"));
+      let slotLabel = "空闲可用";
+      if (reservation && idx < reservation.gpu_count) slotLabel = `为 #${reservation.id} 预留`;
+      else if (policy === "fifo" && node.available_to_new === 0) slotLabel = "等待队首调度";
+      slot.append(head, el("span", "gpu-slot-label", slotLabel));
       if (nextTask) {
         slot.classList.add("is-reserved");
         slot.dataset.taskId = String(nextTask.id);
         slot.dataset.openDetail = String(nextTask.id);
         applyPalette(slot, nextTask.id);
-        slot.title = `排队任务 ${taskLabel(nextTask)} 预计使用此 GPU，正等待同节点其他 GPU 释放`;
+        slot.title = `排队任务 ${taskLabel(nextTask)} 预计使用此 GPU`;
         const nextLine = el("span", "gpu-slot-next");
-        nextLine.append(document.createTextNode(`预留 #${nextTask.id} · `), live("eta-wait", nextTask.id));
+        nextLine.append(document.createTextNode(`预计接续 #${nextTask.id} · `), live("eta-wait", nextTask.id));
         slot.append(nextLine);
       }
     }
@@ -1153,8 +1161,8 @@ function pickTickStep(spanMs) {
 
 function formatTick(ms) {
   const s = Math.round(ms / 1000);
-  if (s < 60) return `+${s}秒`;
-  const m = Math.round(s / 60);
+  if (s % 60 !== 0) return `+${s}秒`;
+  const m = s / 60;
   if (m < 60) return `+${m}分`;
   const h = Math.floor(m / 60);
   const rm = m % 60;
@@ -1178,6 +1186,7 @@ function renderTimeline() {
   if (!state.overview || !state.sim || container.hidden) return;
   const { nodes } = state.overview;
   const sim = state.sim;
+  const now = nowMs();
 
   if (!sim.segments.length) {
     container.replaceChildren(
@@ -1193,9 +1202,9 @@ function renderTimeline() {
   const headerH = 24;
   const groupGap = 10;
   const plotW = width - labelW - padR;
-  const spanMs = Math.max(sim.horizon - sim.now, 60 * 1000) * 1.06;
+  const spanMs = Math.max(sim.horizon - now, 60 * 1000) * 1.06;
   const step = pickTickStep(spanMs);
-  const x = (ms) => labelW + ((ms - sim.now) / spanMs) * plotW;
+  const x = (ms) => labelW + ((ms - now) / spanMs) * plotW;
 
   const rowY = new Map();
   let y = headerH;
@@ -1249,7 +1258,7 @@ function renderTimeline() {
 
   // Time grid
   for (let t = 0; t <= spanMs; t += step) {
-    const gx = x(sim.now + t);
+    const gx = x(now + t);
     svg.append(svgEl("line", { x1: gx, x2: gx, y1: headerH - 4, y2: height - 4, class: "tl-grid" }));
     const label = svgEl("text", { x: gx, y: 14, class: "tl-tick", "text-anchor": t === 0 ? "start" : "middle" });
     label.textContent = t === 0 ? "现在" : formatTick(t);
@@ -1263,7 +1272,7 @@ function renderTimeline() {
     const task = state.taskMap.get(seg.taskId);
     if (!task) continue;
     const palette = paletteFor(seg.taskId);
-    const x0 = x(seg.start);
+    const x0 = x(Math.max(now, seg.start));
     const w = Math.max(x(seg.end) - x0, 3);
     const g = svgEl("g", { class: `tl-bar tl-${seg.kind}` });
     g.dataset.taskId = String(seg.taskId);
@@ -1291,19 +1300,19 @@ function renderTimeline() {
     title.textContent =
       `${taskLabel(task)} · ${seg.node} GPU ${seg.slot}\n` +
       (seg.kind === "running"
-        ? `运行中，预计 ${formatClockMs(seg.end)} 结束${seg.overdue ? "（已超出历史预估）" : ""}`
+        ? `运行中，预计 ${formatClockMs(seg.end)} 结束${seg.overdue ? "（已超出预计时长）" : ""}`
         : `排队中，预计 ${formatClockMs(seg.start)} 启动、${formatClockMs(seg.end)} 结束`);
     g.append(title);
     svg.append(g);
   }
 
   // "Now" marker
-  svg.append(svgEl("line", { x1: x(sim.now), x2: x(sim.now), y1: headerH - 6, y2: height - 2, class: "tl-now" }));
+  svg.append(svgEl("line", { x1: x(now), x2: x(now), y1: headerH - 6, y2: height - 2, class: "tl-now" }));
 
   const note = el(
     "p",
     "timeline-note",
-    `横轴从现在开始，共约 ${fmt(spanMs)}。实线框为运行中任务的预计剩余时间，虚线框为排队任务的预计启动与运行区间，斜纹表示已超出历史预估。运行时长取已完成任务的中位数（${confidenceLevel().text}）。`
+    `横轴从现在开始，共约 ${fmt(spanMs)}。实线框为运行中任务的预计剩余时间，虚线框为排队任务的预计启动与运行区间，斜纹表示已超出预计时长（${confidenceLevel().text}）。`
   );
   container.replaceChildren(svg, note);
   applyHoverLink();
@@ -1379,7 +1388,7 @@ function buildQueueItem(task, total) {
   eta.append(waited);
   if (q && q.triggers.length) {
     const names = q.triggers.map((id) => `#${id}`).join("、");
-    eta.append(el("span", "eta-trigger", `等待 ${names} 结束`));
+    eta.append(el("span", "eta-trigger", `预计使用 ${names} 释放的 GPU`));
   } else if (q && q.estStart !== null && q.estWait < 1000) {
     eta.append(el("span", "eta-trigger", "资源已就绪"));
   }
@@ -1408,7 +1417,7 @@ function renderQueue(overview) {
   if (!queued.length) {
     const li = el("li", "queue-empty");
     const nextFree = Array.from(state.sim?.running.values() || []).sort((a, b) => a.estEnd - b.estEnd)[0];
-    li.append(el("strong", "", "队列为空"), el("span", "", "所有已提交任务都已获得 GPU，新任务只要单节点放得下就会立即运行。"));
+    li.append(el("strong", "", "队列为空"), el("span", "", "新任务只要单节点有足够的可用 GPU 就会立即运行。"));
     if (nextFree) {
       const t = state.taskMap.get(nextFree.taskId);
       const line = el("span", "queue-empty-sub");
@@ -1627,10 +1636,25 @@ function buildTaskRow(task) {
   return row;
 }
 
-function renderTasks(overview) {
+function renderTasks(overview, { clockOnly = false } = {}) {
   const { tasks, nodes } = overview;
-  updateFilterCounts(tasks);
   syncNodeFilterOptions(nodes);
+  const visible = M.filterAndSortTasks(
+    tasks,
+    {
+      status: prefs.status,
+      node: prefs.node,
+      gpu: prefs.gpu,
+      query: state.searchQuery,
+      sortKey: prefs.sortKey,
+      sortDir: prefs.sortDir,
+    },
+    { now: nowMs(), sim: state.sim }
+  );
+  if (clockOnly && visible.every((t, i) => t.id === state.visibleTaskIds[i])) return;
+  state.visibleTaskIds = visible.map((t) => t.id);
+  if (els.detailDialog.open) updateDetailNav();
+  updateFilterCounts(tasks);
   syncFilterControls();
 
   const queuedCount = tasks.filter((t) => t.status === "QUEUED").length;
@@ -1644,20 +1668,6 @@ function renderTasks(overview) {
   } else {
     els.queueNotice.hidden = true;
   }
-
-  const visible = M.filterAndSortTasks(
-    tasks,
-    {
-      status: prefs.status,
-      node: prefs.node,
-      gpu: prefs.gpu,
-      query: state.searchQuery,
-      sortKey: prefs.sortKey,
-      sortDir: prefs.sortDir,
-    },
-    { now: nowMs(), sim: state.sim }
-  );
-  state.visibleTaskIds = visible.map((t) => t.id);
   els.taskCount.textContent = filtersActive()
     ? `筛选结果 ${visible.length} / ${tasks.length} 条`
     : `共 ${tasks.length} 条`;
@@ -1918,8 +1928,7 @@ async function refreshOverview({ source = "manual" } = {}) {
       renderAll();
     } else {
       // Snapshot unchanged: keep the DOM (hover, focus, selection) and only tick live values.
-      computeModel();
-      updateLiveFields();
+      refreshProjectionClock();
       renderSparkline();
       updateDocumentTitle();
     }
@@ -1993,12 +2002,27 @@ function broadcastMutation() {
   }
 }
 
+function refreshProjectionClock() {
+  const now = nowMs();
+  const sim = state.sim;
+  // The forecast remains valid until a running task outlasts a predicted release.
+  if (sim && (now < sim.now || Array.from(sim.running.values()).some(task => now >= task.estEnd))) {
+    renderAll();
+    return;
+  }
+  updateLiveFields();
+  if (prefs.sortKey === "runtime" || prefs.sortKey === "waited") {
+    renderTasks(state.overview, { clockOnly: true });
+  }
+  const previewWait = els.submitPreview.querySelector("time");
+  if (previewWait) previewWait.textContent = fmt(Date.parse(previewWait.dateTime) - now);
+}
+
 function tick() {
   updatePollCountdown();
   if (document.hidden || !state.overview) return;
   state.tickCount += 1;
-  computeModel();
-  updateLiveFields();
+  refreshProjectionClock();
   updateSyncAgo();
   if (!inCluster() && prefs.clusterView === "timeline" && state.tickCount % TIMELINE_REFRESH_TICKS === 0) {
     renderTimeline();
@@ -2224,7 +2248,7 @@ function buildLifecycle(task) {
         task.status === "QUEUED"
           ? "预计开始"
           : task.status === "RUNNING"
-          ? `${task.node_id} · ${formatSlots(r?.slots)}`
+          ? `${task.node_id} · ${formatSlots(task.gpu_ids)}`
           : canceledInQueue
           ? ""
           : "运行时长",
@@ -2316,7 +2340,7 @@ function buildInsight(task) {
     section.append(grid);
     if (q?.node) section.append(buildMiniSlots(q.node, q.slots, "projected"));
     const triggerText = q?.triggers.length
-      ? `推演依据：${q.triggers.map((id) => taskLabel(state.taskMap.get(id)) || `#${id}`).join("、")} 结束后，${q.node} 的空闲 GPU 将达到 ${task.gpu_count} 卡。`
+      ? `预计在 ${q.node} 使用 ${q.triggers.map((id) => taskLabel(state.taskMap.get(id)) || `#${id}`).join("、")} 释放的 GPU。`
       : q?.impossible
       ? "该任务的 GPU 需求超过任一节点容量，无法估算。"
       : "推演依据：按当前调度策略回放资源释放事件。";
@@ -2329,23 +2353,23 @@ function buildInsight(task) {
       metric("已运行", live("runtime", task.id)),
       metric("预计剩余", live("remaining", task.id), r?.overdue ? "is-warn" : "is-emphasis"),
       metric("预计结束", live("est-end", task.id)),
-      metric("占用 GPU", `${task.node_id} · ${formatSlots(r?.slots)}`),
+      metric("占用 GPU", `${task.node_id} · ${formatSlots(task.gpu_ids)}`),
       metric("排队耗时", fmt(M.waitedMs(task, now))),
       metric("估算依据", r ? describeEstimateSource(r.estimate) : "—")
     );
-    section.append(grid, liveProgress(task.id, "detail-progress"), buildMiniSlots(task.node_id, r?.slots || [], "self"));
+    section.append(grid, liveProgress(task.id, "detail-progress"), buildMiniSlots(task.node_id, task.gpu_ids, "self"));
     const unblocks = Array.from(sim?.queued.values() || []).filter((q) => q.triggers.includes(task.id));
     if (unblocks.length) {
       section.append(
         el(
           "p",
           "insight-note",
-          `该任务结束后预计启动：${unblocks.map((q) => taskLabel(state.taskMap.get(q.taskId))).join("、")}。`
+          `${unblocks.map((q) => taskLabel(state.taskMap.get(q.taskId))).join("、")} 预计使用本任务释放的 GPU。`
         )
       );
     }
     if (r?.overdue) {
-      section.append(el("p", "insight-note is-warn", "运行时间已超过同规格历史中位数，剩余时间按额外 20%（至少 30 秒）估算。"));
+      section.append(el("p", "insight-note is-warn", `运行时间已超过预计的 ${fmt(r.estimate.ms)}，剩余时间按预计时长的 20%（至少 30 秒）估算。`));
     }
   } else {
     const runMs = M.runtimeMs(task, now);

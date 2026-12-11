@@ -78,10 +78,10 @@
 
     const byGpu = {};
     for (const [gpu, list] of groups) {
-      byGpu[gpu] = { ms: Math.max(median(list), MIN_RUNTIME_MS), samples: list.length };
+      byGpu[gpu] = { ms: median(list), samples: list.length };
     }
     const overall = all.length
-      ? { ms: Math.max(median(all), MIN_RUNTIME_MS), samples: all.length }
+      ? { ms: median(all), samples: all.length }
       : null;
 
     return {
@@ -89,13 +89,10 @@
       byGpu,
       overall,
       estimate(gpuCount) {
-        if (byGpu[gpuCount]) {
-          return { ms: byGpu[gpuCount].ms, source: "gpu", samples: byGpu[gpuCount].samples };
-        }
-        if (overall) {
-          return { ms: overall.ms, source: "overall", samples: overall.samples };
-        }
-        return { ms: defaultMs, source: "default", samples: 0 };
+        const group = byGpu[gpuCount];
+        const history = group || overall;
+        if (!history) return { ms: defaultMs, source: "default", samples: 0 };
+        return { ms: Math.max(history.ms, MIN_RUNTIME_MS), source: group ? "gpu" : "overall", samples: history.samples };
       },
     };
   }
@@ -255,7 +252,6 @@
 
     let pending = queue.filter((t) => !queued.get(t.id).impossible);
     let t = now;
-    let triggers = [];
     let guard = 0;
     const reservationTargets = nodes.slice().sort((a, b) =>
       a.capacity - b.capacity || (a.node_id < b.node_id ? -1 : 1)
@@ -291,14 +287,19 @@
         const ns = nodeState.get(fit.node);
         const slotIdx = chooseGpuSlots(available[fit.node], task.gpu_count);
         available[fit.node] = available[fit.node].filter((id) => !slotIdx.includes(id));
-        for (const id of slotIdx) ns.slots[id] = { busyUntil: end, taskId: task.id };
+        // Only the previous occupants of the projected slots supply GPUs to this task.
+        const predecessors = new Set();
+        for (const id of slotIdx) {
+          if (ns.slots[id].taskId !== null) predecessors.add(ns.slots[id].taskId);
+          ns.slots[id] = { busyUntil: end, taskId: task.id };
+        }
         Object.assign(info, {
           estStart: t,
           estWait: t - now,
           estEnd: end,
           node: fit.node,
           slots: slotIdx,
-          triggers: triggers.slice(),
+          triggers: Array.from(predecessors),
         });
         for (const i of slotIdx) {
           segments.push({ taskId: task.id, node: fit.node, slot: i, start: t, end, kind: "projected", overdue: false });
@@ -314,13 +315,6 @@
         }
       }
       if (!Number.isFinite(next)) break;
-      const ending = new Set();
-      for (const ns of nodeState.values()) {
-        for (const s of ns.slots) {
-          if (s.busyUntil === next && s.taskId !== null) ending.add(s.taskId);
-        }
-      }
-      triggers = Array.from(ending);
       t = next;
     }
 
