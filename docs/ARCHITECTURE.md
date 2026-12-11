@@ -46,7 +46,7 @@ flowchart TD
 | `GET /api/overview` | 200，返回 `tasks` 与 `nodes` | 模拟模式从同一数据库快照读取并返回 `scheduling_policy`。Kubernetes 模式返回 `backend: "kubernetes"`，Job、Pod 与 Node 来自多次集群 API 请求。 |
 | `GET /api/tasks`、`GET /api/nodes`、`GET /api/tasks/{id}` | 200，返回任务列表、节点列表或任务详情 | 合法但不存在的任务 ID 返回 404。任务 ID 路径参数必须是 1 到 `2^63−1` 的整数。 |
 | `POST /api/tasks/{id}/complete`、`POST /api/tasks/{id}/cancel` | 200，返回任务记录 | 不存在返回 404，非法状态转换返回 409。模拟模式可手动完成。Kubernetes 模式由 Job 控制器确认完成，取消过程可能先返回 `CANCELING`。 |
-| `GET /readyz` | 204 | Kubernetes 模式通过列举任务命名空间内的平台 Job 检查就绪。 |
+| `GET /readyz` | 204 / 503 | 模拟模式在写事务内执行零行更新并读取节点分配与队首记录，数据库只读或不可用时返回 503。Kubernetes 模式确认任务命名空间存在且未进入删除流程，检查 Job、Pod 和 Node 的列表权限，并核验任务命名空间的 Job 创建、单条读取与更新权限。 |
 
 `Idempotency-Key` 为可选提交请求头，接受 1–128 个 ASCII 字符，允许字母、数字和 `._:-`。模拟模式比较规范化后的名称与 GPU 数量。同键同参返回已有任务的当前记录，即使任务已进入终态也保留原 ID。省略键会创建新任务。数据库繁忙和集群 API 请求失败等已处理的故障返回 503。[路由和错误映射](../app/api.py) · [提交逻辑](../app/service.py)
 

@@ -54,7 +54,7 @@ def now() -> str:
 
 
 @contextmanager
-def transaction(database: Path | str, *, write: bool = False):
+def transaction(database: Path | str, *, write: bool = False, allow_create: bool = False):
     if isinstance(database, str):
         try:
             with psycopg.connect(
@@ -70,21 +70,28 @@ def transaction(database: Path | str, *, write: bool = False):
                     db.execute("SET LOCAL idle_in_transaction_session_timeout = '30s'")
                     db.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEDULER_LOCK,))
                 yield db
-        except psycopg.OperationalError as exc:
+        except (
+            psycopg.OperationalError, psycopg.errors.ReadOnlySqlTransaction, psycopg.errors.InsufficientPrivilege,
+        ) as exc:
             raise StorageBusy("共享数据库暂不可用，请检查任务状态后重试。") from exc
         return
 
-    with closing(sqlite3.connect(database, timeout=3, isolation_level=None)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        try:
+    mode = ("rwc" if allow_create else "rw") if write else "ro"
+    target = database.resolve().as_uri() + "?mode=" + mode
+    try:
+        with closing(sqlite3.connect(target, uri=True, timeout=3, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
             with db:
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield db
-        except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                raise StorageBusy("数据库忙，请稍后重试。") from exc
-            raise
+    except sqlite3.OperationalError as exc:
+        code = exc.sqlite_errorcode & 0xFF
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise StorageBusy("数据库忙，请稍后重试。") from exc
+        if code in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN):
+            raise StorageBusy("任务数据库不可访问或只读。") from exc
+        raise
 
 
 def execute(db: Connection, statement: str, params: tuple):
@@ -180,7 +187,7 @@ def initialize(database: Path | str) -> None:
     path = database
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with transaction(path, write=True) as db:
+        with transaction(path, write=True, allow_create=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
                 raise ValueError(f"Unsupported database version {version}")
