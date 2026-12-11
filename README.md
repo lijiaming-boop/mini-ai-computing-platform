@@ -110,6 +110,17 @@ python -m pytest -q -s tests/test_scheduler_workloads.py
 
 [需求与验收场景](docs/REQUIREMENTS.md) · [最终决策](docs/DECISIONS.md) · [架构、数据流与接口](docs/ARCHITECTURE.md) · [讲解：边界、调度与并发](docs/WALKTHROUGH.md) · [开发计划](docs/DEVELOPMENT_PLAN.md) · [AI 工具使用说明](docs/AI_USAGE.md)
 
-**关键评审与验证记录**　[PR #1 功能整合](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/1) · [PR #2 架构文档对齐](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/2)
+### 关键评审与验证记录
+
+| PR | 合并提交 | 改动范围与验证摘要 |
+| --- | --- | --- |
+| [#1 功能整合](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/1) | `a5a9255` | 汇总主线核心实现（骨架、恢复、PostgreSQL 多副本、Kubernetes Job、三策略逻辑卡号与控制台）；通过 48 项并发及接口集成用例、Chromium 与临时 K8s 双副本验证。 |
+| [#2 架构文档对齐](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/2) | `b157394` | 对齐 `docs/ARCHITECTURE.md` 与当前实现，补充默认公平回填、卡号表、K8s Job 流程与 `(2, 1)` 布局示例；45 项集成用例与 6 种策略布局核对通过。 |
+| [#6 模拟事务补位反馈](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/6) | `f9545ce` | 完成与取消在同一写事务返回 `Task-Previous-Status` 和 `Task-Started-Ids`；8 并发 40 轮复测（`benchmarks/transaction_feedback.py`）首次补位 `40/40`、幂等重试 `280/280`，63 项 pytest 与 10 项 JS 测试通过。 |
+| [#7 K8s 收尾状态与启动时间](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/7) | `a77f8ee` | 新增 `FINISHING` 收尾态、按控制器属主 UID 关联 Pod 并持久化 `started-at` 注解；1,000 轮回放（`benchmarks/job_lifecycle.py`）收尾识别与清理后启动时间保留均为 `1,000/1,000`，63 项 pytest 与 10 项 JS 测试通过。 |
+| [#8 深度就绪检查](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/8) | `19ca670` | 模拟 `/readyz` 改为写事务校验并禁止运行期自动建库，K8s `/readyz` 核验命名空间与 Job `create/get/patch` 权限并更新 RBAC；8 并发缺库故障注入（`benchmarks/readiness.py`）`40/40` 返回 503，63 项 pytest 与 10 项 JS 测试通过。 |
+| [#9 数据库时钟与 64 位 ID](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/9) | `e00e5b5` | PostgreSQL 时间改取数据库单调时钟、分配表外键升 `BIGINT`、API 从 `2^53` 起输出十进制字符串 ID；真库边界压测（`benchmarks/postgres_ids.py`）`32/32` 大 ID 成功创建且互异，63 项 pytest 与 10 项 JS 测试通过。 |
+| [#10 预测复用与卡位依赖](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/10) | `b206937` | 稳定快照复用调度推演并按卡位前任任务解释接续依赖、按 API `gpu_ids` 显示实际占卡；Chrome 压测（`benchmarks/projection_clock.py`）每 180 次 `tick()` 推演调用由 `180` 降至 `0`，63 项 pytest 与 10 项 JS 测试通过。 |
+| [#11 视图拆分与交互竞态](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/11) | `a63bd86` | 将 2,765 行 `app.js` 拆分为 4 个脚本，按请求体维护幂等键并丢弃过期详情响应；Chrome 40 轮交错回放（`benchmarks/console_retries.py`）键复用、保留新草稿与详情保最新均为 `40/40`，63 项 pytest 与 10 项 JS 测试通过。 |
 
 历史设计记录见 [需求讨论](docs/REQUIREMENTS_DISCUSSION.md)、[C++ 可行性评估](docs/CPP_EVALUATION.md) 和 [C++ 与 Python 对比](docs/CPP_VS_PYTHON.md)。
