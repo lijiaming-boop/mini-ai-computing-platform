@@ -47,6 +47,7 @@ const STATUS_LABELS = {
   COMPLETED: "已完成",
   CANCELED: "已取消",
   CANCELING: "取消中",
+  FINISHING: "等待结果",
   FAILED: "失败",
 };
 
@@ -834,14 +835,14 @@ function renderKpis(overview) {
     els.kpiMaxSingleMeta.textContent = `单节点最多空闲 ${maxSingleFree} 卡`;
   }
 
-  const counts = { RUNNING: 0, QUEUED: 0, COMPLETED: 0, CANCELED: 0, CANCELING: 0, FAILED: 0 };
+  const counts = { RUNNING: 0, QUEUED: 0, FINISHING: 0, COMPLETED: 0, CANCELED: 0, CANCELING: 0, FAILED: 0 };
   for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
 
   els.kpiActiveTasks.textContent = `${counts.RUNNING} 运行 · ${counts.QUEUED} 排队`;
   els.kpiQueueCard.classList.toggle("has-queue", counts.QUEUED > 0);
   const head = tasks.filter((t) => t.status === "QUEUED").sort((a, b) => a.id - b.id)[0];
   if (inCluster()) {
-    els.kpiActiveMeta.textContent = `Kubernetes Job · ${counts.CANCELING} 个任务正在取消`;
+    els.kpiActiveMeta.textContent = `Kubernetes Job · ${counts.FINISHING} 个等待结果 · ${counts.CANCELING} 个正在取消`;
   } else if (head) {
     els.kpiActiveMeta.replaceChildren(
       document.createTextNode(`队首 #${head.id}「${head.name}」需 ${head.gpu_count} 卡 · 预计等待 `),
@@ -914,11 +915,11 @@ function renderClusterLegend(overview) {
   const { nodes, tasks } = overview;
   const cap = nodes.reduce((s, n) => s + n.capacity, 0);
   const used = nodes.reduce((s, n) => s + n.used, 0);
-  const free = cap - used;
+  const free = nodes.reduce((s, n) => s + n.free, 0);
   const maxFree = nodes.reduce((m, n) => Math.max(m, n.free), 0);
   const running = tasks.filter((t) => t.status === "RUNNING");
-  const queued = tasks.filter((t) => t.status === "QUEUED");
-  const demand = queued.reduce((s, t) => s + t.gpu_count, 0);
+  const waitingForGpu = tasks.filter((t) => t.status === "QUEUED" && t.node_id === null);
+  const demand = waitingForGpu.reduce((s, t) => s + t.gpu_count, 0);
   const pressure = cap ? Math.round(((used + demand) / cap) * 100) : 0;
 
   const item = (swatch, label, value, note, extraClass = "") => {
@@ -939,7 +940,7 @@ function renderClusterLegend(overview) {
   els.clusterLegend.replaceChildren(
     ...nodeLines,
     item("swatch-free", "空闲", `${free} 卡`, `最大单节点 ${maxFree} 卡`),
-    item("swatch-queue", "排队需求", `${demand} 卡`, `${queued.length} 个任务等待`, queued.length ? "is-warn" : ""),
+    item("swatch-queue", "排队需求", `${demand} 卡`, `${waitingForGpu.length} 个任务等待分配`, demand ? "is-warn" : ""),
     item(
       "swatch-pressure",
       "需求压力",
@@ -1419,9 +1420,9 @@ function renderQueue(overview) {
 
 /* -------------------- Task Table -------------------- */
 function updateFilterCounts(tasks) {
-  const counts = { ALL: tasks.length, RUNNING: 0, QUEUED: 0, COMPLETED: 0, CANCELED: 0, CANCELING: 0, FAILED: 0 };
+  const counts = { ALL: tasks.length };
   for (const task of tasks) {
-    if (counts[task.status] !== undefined) counts[task.status] += 1;
+    counts[task.status] = (counts[task.status] || 0) + 1;
   }
   for (const badge of els.statusFilters.querySelectorAll("[data-count]")) {
     badge.textContent = String(counts[badge.dataset.count] ?? 0);
@@ -1559,14 +1560,15 @@ function buildTaskRow(task) {
     const line = el("span", "dur-main");
     line.append(document.createTextNode("已等待 "), live("waited", task.id));
     durCell.append(line);
-  } else if (task.status === "RUNNING") {
+  } else if (task.status === "RUNNING" || (task.status === "CANCELING" && task.started_at)) {
     const line = el("span", "dur-main");
-    line.append(document.createTextNode("已运行 "), live("runtime", task.id));
+    line.append(document.createTextNode(task.status === "RUNNING" ? "已运行 " : "启动至今 "), live("runtime", task.id));
     durCell.append(line, el("span", "dur-sub", `排队 ${fmt(M.waitedMs(task, nowMs()))}`));
   } else {
     const runMs = M.runtimeMs(task, nowMs());
+    const pendingDuration = task.status === "FINISHING" ? "结束时间待确认" : "未运行";
     durCell.append(
-      el("span", "dur-main", runMs !== null ? `运行 ${fmt(runMs)}` : "未运行"),
+      el("span", "dur-main", runMs !== null ? `运行 ${fmt(runMs)}` : pendingDuration),
       el("span", "dur-sub", `排队 ${fmt(M.waitedMs(task, nowMs()))}`)
     );
   }
@@ -1631,7 +1633,7 @@ function renderTasks(overview) {
     const maxSingleFree = nodes.reduce((m, n) => Math.max(m, n.free), 0);
     els.queueNotice.hidden = false;
     els.queueNotice.textContent = inCluster()
-      ? `${queuedCount} 个 Job 正在等待调度、容器启动或执行结果。`
+      ? `${queuedCount} 个 Job 正在等待调度或容器启动。`
       : `当前有 ${queuedCount} 个任务排队。集群共空闲 ${totalFree} 卡，最大单节点空闲 ${maxSingleFree} 卡。排队原因和预计等待见上方。`;
   } else {
     els.queueNotice.hidden = true;
@@ -1704,7 +1706,7 @@ function renderAll() {
   document.querySelector(".slot-legend").hidden = cluster;
   els.defaultRuntime.closest("label").hidden = cluster;
   els.estimateBasis.hidden = cluster;
-  for (const status of ["FAILED", "CANCELING"]) {
+  for (const status of ["FAILED", "CANCELING", "FINISHING"]) {
     els.statusFilters.querySelector(`[data-status="${status}"]`).hidden = !cluster;
     if (!cluster && prefs.status === status) prefs.status = "ALL";
   }

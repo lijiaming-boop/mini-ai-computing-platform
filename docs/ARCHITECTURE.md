@@ -166,8 +166,9 @@ stateDiagram-v2
 
 | API 状态 | 当前实现的判定 |
 | --- | --- |
-| `QUEUED` | Job 已创建，等待 Pod 创建、调度、启动或控制器确认运行结果。可从 Pod 条件或容器等待状态得到原因。 |
+| `QUEUED` | Job 已创建，等待 Pod 创建、调度或启动。可从 Pod 条件或容器等待状态得到原因。 |
 | `RUNNING` | 所属 Pod 为运行态，且工作负载容器已进入运行。节点取自 Pod。 |
+| `FINISHING` | Job 已满足成功或失败判据，或已有执行记录且没有正在运行或等待启动的工作负载。工作负载退出后，即使日志边车仍运行，平台也会停止计算排队需求，等待控制器写入终态。 |
 | `COMPLETED`、`FAILED` | Job 的 `Complete=True` 或 `Failed=True` 决定终态。 |
 | `CANCELING`、`CANCELED` | 取消附带 Job 的 `resourceVersion` 并设置 `spec.suspend=true`。修改冲突后重读 Job，取消路径最多尝试三轮。Job 出现 `Suspended=True`、没有未终态 Pod，且 Job 的 `active` 与 `terminating` 均为空或 0 时，返回 `CANCELED`。 |
 

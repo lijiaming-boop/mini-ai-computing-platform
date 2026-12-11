@@ -25,7 +25,7 @@
   const MIN_RUNTIME_MS = 1000;
   const OVERDUE_EXTRA_RATIO = 0.2;
   const OVERDUE_EXTRA_MIN_MS = 30 * 1000;
-  const STATUS_ORDER = { RUNNING: 0, QUEUED: 1, CANCELING: 2, COMPLETED: 3, FAILED: 4, CANCELED: 5 };
+  const STATUS_ORDER = { RUNNING: 0, QUEUED: 1, FINISHING: 2, CANCELING: 3, COMPLETED: 4, FAILED: 5, CANCELED: 6 };
 
   function toMs(iso) {
     if (!iso) return null;
@@ -422,18 +422,18 @@
   function waitedMs(task, now) {
     const created = toMs(task.created_at);
     if (created === null) return null;
-    if (task.status === "QUEUED") return Math.max(0, now - created);
     const started = toMs(task.started_at);
     if (started !== null) return Math.max(0, started - created);
+    if (task.status === "QUEUED") return Math.max(0, now - created);
     const finished = toMs(task.finished_at);
     return finished !== null ? Math.max(0, finished - created) : null;
   }
 
-  /** Time spent running (live for RUNNING tasks). */
+  /** Elapsed time since startup while running or awaiting cancellation confirmation. */
   function runtimeMs(task, now) {
     const started = toMs(task.started_at);
     if (started === null) return null;
-    if (task.status === "RUNNING") return Math.max(0, now - started);
+    if (task.status === "RUNNING" || task.status === "CANCELING") return Math.max(0, now - started);
     const finished = toMs(task.finished_at);
     return finished !== null ? Math.max(0, finished - started) : null;
   }

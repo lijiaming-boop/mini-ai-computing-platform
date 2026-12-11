@@ -64,11 +64,14 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/tasks/$($task.id)"
 
 | API 状态 | 集群中的依据 |
 | --- | --- |
-| `QUEUED` | 等待创建 Pod、调度、启动或 Job 控制器确认执行结果。Pod 已绑定时会显示节点，并计入 GPU 申请量。 |
+| `QUEUED` | 等待创建 Pod、调度或启动。Pod 已绑定时会显示节点，并计入 GPU 占用量。 |
 | `RUNNING` | 任务容器已进入运行态，节点取自 Pod 的 `spec.nodeName`。 |
+| `FINISHING` | Job 已进入成功或失败收尾阶段，或工作负载已退出且没有正在运行或等待启动的替代 Pod。日志边车仍运行时也可进入此状态。页面停止累计排队时间和排队需求，结束时间在控制器确认终态后填写。 |
 | `COMPLETED` / `FAILED` | Job 出现 `Complete=True` / `Failed=True`。容器自行退出，平台页面自动更新。 |
 | `CANCELING` / `CANCELED` | 取消接口用 `resourceVersion` 更新 Job 的 `spec.suspend`。控制器确认挂起且活动 Pod 退出后，显示已取消。 |
 
 节点容量取自 `status.allocatable`，已用量包含所有命名空间中已绑定且未终止的 Pod，包含初始化容器和可重启边车的有效申请量。页面每两秒查询一次；Job、Pod 和 Node 由不同 API 请求读取，各视图可能短暂存在时间差。实际选卡和硬件利用率可通过工作负载日志与监控系统检查。
 
 两个 API 副本从同一命名空间读取 Job。提供 `Idempotency-Key` 时，重复提交映射到同一个 Job 名称，参数冲突返回 HTTP 409。Job 保留期间可跨应用重启查询历史和重试提交。集群管理员删除 Job 后，其任务历史和对应提交键也随之移除。原模拟库中的历史仍可在模拟模式中查询，切换后新提交的任务才会创建 Job。[Kubernetes Job 生命周期](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
+
+任务列表、详情和总览均通过 Pod 的控制器属主 UID 关联 Job。平台首次从 Pod 读到工作负载容器的实际启动时间时，会将其保存到 Job 注解 `mini-ai.platform/started-at`。此后清理该 Pod 或重启 API 副本，仍可从 Job 读取启动时间。如果在平台首次读取前就清理了 Pod，启动时间显示为空。

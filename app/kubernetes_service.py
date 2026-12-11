@@ -177,17 +177,21 @@ def task_view(job: client.V1Job, pods: list[client.V1Pod]) -> ClusterTask:
     conditions = true_conditions(job)
     live = [p for p in pods if p.status.phase not in ENDED]
     running = None
-    started = annotations.get(STARTED)
+    waiting = None
+    first_start = None
     for p in pods:
-        for c in p.status.container_statuses or []:
-            if c.name == "workload" and c.state:
-                state = c.state.running or c.state.terminated
-                if state and state.started_at:
-                    started = iso(state.started_at)
-                if c.state.running and p.status.phase == "Running":
-                    running = p
-    pod = running or next(iter(live), None)
+        state = next((c.state for c in p.status.container_statuses or [] if c.name == "workload"), None)
+        observed = state and (state.running or state.terminated)
+        if observed and observed.started_at and (first_start is None or observed.started_at < first_start):
+            first_start = observed.started_at
+        if state and state.running and p.status.phase == "Running":
+            running = p
+        elif p.status.phase not in ENDED and not (state and state.terminated):
+            waiting = waiting or p
+    active_workload = running or waiting
+    pod = active_workload or next(iter(live), None)
     node = pod.spec.node_name if pod else None
+    started = annotations.get(STARTED) or iso(first_start)
     finished = message = None
     terminal = conditions.get("Complete") or conditions.get("Failed")
     if terminal:
@@ -203,6 +207,11 @@ def task_view(job: client.V1Job, pods: list[client.V1Pod]) -> ClusterTask:
         else:
             status = TaskStatus.CANCELING
             message = "等待 Job 控制器停止 Pod"
+    elif {"SuccessCriteriaMet", "FailureTarget"} & conditions.keys() or (
+        not active_workload and (pods or started or (job.status and (job.status.succeeded or job.status.failed)))
+    ):
+        status = TaskStatus.FINISHING
+        message = "等待 Job 控制器确认执行结果"
     elif running:
         status = TaskStatus.RUNNING
     else:
@@ -258,13 +267,38 @@ class KubernetesTaskService:
                 return job
         raise TaskNotFound(f"任务 #{task_id} 不存在。")
 
+    def _namespace_pods(self) -> list[client.V1Pod]:
+        return self.core.list_namespaced_pod(self.namespace, _request_timeout=TIMEOUT).items
+
     def _pods(self, job: client.V1Job) -> list[client.V1Pod]:
-        pods = self.core.list_namespaced_pod(
-            self.namespace,
-            label_selector=f"batch.kubernetes.io/controller-uid={job.metadata.uid}",
-            _request_timeout=TIMEOUT,
-        ).items
-        return group_job_pods(pods).get(job.metadata.uid, [])
+        return group_job_pods(self._namespace_pods()).get(job.metadata.uid, [])
+
+    def _observe(self, job: client.V1Job, pods: list[client.V1Pod]) -> tuple[client.V1Job, ClusterTask]:
+        task = task_view(job, pods)
+        if not task.started_at or STARTED in job.metadata.annotations:
+            return job, task
+        uid = job.metadata.uid
+        for attempt in range(3):
+            patch = {
+                "metadata": {
+                    "resourceVersion": job.metadata.resource_version,
+                    "annotations": {STARTED: task.started_at},
+                },
+            }
+            try:
+                job = self.batch.patch_namespaced_job(
+                    job.metadata.name, self.namespace, patch, _request_timeout=TIMEOUT
+                )
+                break
+            except ApiException as exc:
+                if exc.status != 409 or attempt == 2:
+                    raise
+            job = self._read_job(task.id)
+            if job.metadata.uid != uid:
+                raise TaskNotFound(f"任务 #{task.id} 已被替换。")
+            if STARTED in job.metadata.annotations:
+                break
+        return job, task_view(job, pods)
 
     def submit(self, request: TaskCreate, key: str | None = None) -> ClusterTask:
         digest = hashlib.sha256(key.encode()).hexdigest() if key else None
@@ -280,7 +314,7 @@ class KubernetesTaskService:
                 job = self._read_job(task_id)
             except TaskNotFound as missing:
                 raise SubmissionConflict("Job 名称已被占用，请更换提交键。") from missing
-            existing = task_view(job, self._pods(job))
+            job, existing = self._observe(job, self._pods(job))
             if (
                 not digest
                 or job.metadata.annotations.get(SUBMISSION) != digest
@@ -292,21 +326,19 @@ class KubernetesTaskService:
 
     def task(self, task_id: int) -> ClusterTask:
         job = self._read_job(task_id)
-        return task_view(job, self._pods(job))
+        _, task = self._observe(job, self._pods(job))
+        return task
 
     def _tasks(self, pods: list[client.V1Pod]) -> list[ClusterTask]:
         by_uid = group_job_pods(pods)
         jobs = self.batch.list_namespaced_job(
             self.namespace, label_selector=SELECTOR, _request_timeout=TIMEOUT
         )
-        tasks = [task_view(job, by_uid.get(job.metadata.uid, [])) for job in jobs.items]
+        tasks = [self._observe(job, by_uid.get(job.metadata.uid, []))[1] for job in jobs.items]
         return sorted(tasks, key=lambda t: (t.created_at, t.id))
 
     def tasks(self) -> list[ClusterTask]:
-        pods = self.core.list_namespaced_pod(
-            self.namespace, label_selector=SELECTOR, _request_timeout=TIMEOUT
-        )
-        return self._tasks(pods.items)
+        return self._tasks(self._namespace_pods())
 
     def _nodes(self, pods: list[client.V1Pod]) -> list[Node]:
         return node_inventory(self.core.list_node(_request_timeout=TIMEOUT).items, pods)
@@ -322,22 +354,17 @@ class KubernetesTaskService:
         # Retry a stale resourceVersion against the latest Job, including its terminal conditions.
         for _ in range(3):
             job = self._read_job(task_id)
-            current = task_view(job, self._pods(job))
+            job, current = self._observe(job, self._pods(job))
             if not cancel:
                 if current.status == TaskStatus.COMPLETED:
                     return current
                 raise InvalidTransition("集群任务由 Job 控制器确认完成。")
             if current.status in (TaskStatus.CANCELING, TaskStatus.CANCELED):
                 return current
-            if current.status in (TaskStatus.COMPLETED, TaskStatus.FAILED) or (
-                {"SuccessCriteriaMet", "FailureTarget"} & true_conditions(job).keys()
-            ):
+            if current.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.FINISHING):
                 raise InvalidTransition(f"任务 #{task_id} 已结束或正在结束。")
-            annotations = {CANCEL: "true"}
-            if current.started_at:
-                annotations[STARTED] = current.started_at
             patch = {
-                "metadata": {"resourceVersion": job.metadata.resource_version, "annotations": annotations},
+                "metadata": {"resourceVersion": job.metadata.resource_version, "annotations": {CANCEL: "true"}},
                 "spec": {"suspend": True},
             }
             try:
@@ -350,5 +377,6 @@ class KubernetesTaskService:
                 if exc.status != 409:
                     raise
                 continue
-            return task_view(updated, self._pods(updated))
+            _, current = self._observe(updated, self._pods(updated))
+            return current
         raise InvalidTransition("Job 状态正在变化，请重试取消操作。")
