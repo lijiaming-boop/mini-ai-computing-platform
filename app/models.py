@@ -1,7 +1,7 @@
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_serializer
 
 from .scheduler import SchedulingPolicy
 
@@ -22,12 +22,16 @@ class TaskCreate(BaseModel):
 
 
 class TaskRecord(TaskCreate):
-    id: int
+    id: int = Field(gt=0)
     status: TaskStatus
     node_id: str | None
     created_at: str
     started_at: str | None
     finished_at: str | None
+
+    @field_serializer("id", when_used="json")
+    def serialize_id(self, task_id: int) -> int | str:
+        return task_id if task_id < 2**53 else str(task_id)
 
 
 class Task(TaskRecord):

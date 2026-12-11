@@ -18,7 +18,7 @@ const REQUEST_TIMEOUT_MS = 8000;
 const MAX_EVENT_LOG = 60;
 const MAX_HISTORY_POINTS = 240;
 const TIMELINE_REFRESH_TICKS = 5;
-const VIRTUAL_TASK_ID = Number.MAX_SAFE_INTEGER;
+const VIRTUAL_TASK_ID = 2n ** 63n; // Sort the submit preview after every persisted task.
 const QUEUED_REASON = "已排队，暂无单个节点有足够的空闲 GPU。";
 const POLICY_LABELS = {
   fifo: "严格 FIFO · 等待队首获得 GPU 后再分配后续任务",
@@ -294,8 +294,13 @@ function nowMs() {
   return Date.now() + state.clockSkewMs;
 }
 
+function taskIdFromText(text) {
+  const id = BigInt(text);
+  return id <= Number.MAX_SAFE_INTEGER ? Number(id) : String(id);
+}
+
 function paletteFor(taskId) {
-  return SLOT_PALETTE[taskId % SLOT_PALETTE.length];
+  return SLOT_PALETTE[BigInt(taskId) % BigInt(SLOT_PALETTE.length)];
 }
 
 function applyPalette(node, taskId) {
@@ -412,7 +417,8 @@ async function apiRequest(path, options = {}, context = {}) {
     : {};
 
   if (response.ok) {
-    if (context.isCreate && !Number.isSafeInteger(body?.id)) {
+    if (context.isCreate && !Number.isSafeInteger(body?.id) &&
+        !(typeof body?.id === "string" && /^[1-9]\d*$/.test(body.id))) {
       throw new ApiError("未收到完整的任务记录，可在当前页面用原参数重试。");
     }
     return { status: response.status, data: body, headers: response.headers };
@@ -661,7 +667,7 @@ function liveText(kind, id) {
 function updateLiveFields(root = document) {
   for (const node of root.querySelectorAll("[data-live]")) {
     const kind = node.dataset.live;
-    const id = node.dataset.liveId !== undefined ? Number(node.dataset.liveId) : undefined;
+    const id = node.dataset.liveId !== undefined ? taskIdFromText(node.dataset.liveId) : undefined;
     if (kind === "progress") {
       applyProgress(node, id);
       continue;
@@ -840,7 +846,7 @@ function renderKpis(overview) {
 
   els.kpiActiveTasks.textContent = `${counts.RUNNING} 运行 · ${counts.QUEUED} 排队`;
   els.kpiQueueCard.classList.toggle("has-queue", counts.QUEUED > 0);
-  const head = tasks.filter((t) => t.status === "QUEUED").sort((a, b) => a.id - b.id)[0];
+  const head = tasks.filter((t) => t.status === "QUEUED").sort(M.compareTaskIds)[0];
   if (inCluster()) {
     els.kpiActiveMeta.textContent = `Kubernetes Job · ${counts.FINISHING} 个等待结果 · ${counts.CANCELING} 个正在取消`;
   } else if (head) {
@@ -1022,7 +1028,7 @@ function buildNodeCard(node, nextBySlot) {
   const tasks = state.overview.tasks;
   const runningOnNode = tasks
     .filter((t) => t.status === "RUNNING" && t.node_id === node.node_id)
-    .sort((a, b) => a.id - b.id);
+    .sort(M.compareTaskIds);
   const card = el("article", "node-card");
   const pct = node.capacity > 0 ? Math.round((node.used / node.capacity) * 100) : 0;
   const isFull = node.free === 0;
@@ -1385,7 +1391,7 @@ function buildQueueItem(task, total) {
 function renderQueue(overview) {
   if (inCluster()) {
     const waiting = overview.tasks.filter((task) => task.status === "QUEUED")
-      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || M.compareTaskIds(a, b));
     const items = waiting.map((task) => {
       const item = el("li", "queue-empty");
       const link = el("button", "btn btn-sm btn-ghost", taskLabel(task));
@@ -1398,7 +1404,7 @@ function renderQueue(overview) {
     return;
   }
   renderEstimateBasis();
-  const queued = overview.tasks.filter((t) => t.status === "QUEUED").sort((a, b) => a.id - b.id);
+  const queued = overview.tasks.filter((t) => t.status === "QUEUED").sort(M.compareTaskIds);
   if (!queued.length) {
     const li = el("li", "queue-empty");
     const nextFree = Array.from(state.sim?.running.values() || []).sort((a, b) => a.estEnd - b.estEnd)[0];
@@ -2117,7 +2123,7 @@ async function performTaskAction(task, action, { fromDialog = false } = {}) {
     const previous = headers.get("Task-Previous-Status");
     const startedIds = headers.get("Task-Started-Ids");
     const started = (startedIds || "").split(",").filter(Boolean).map(id => {
-      const task = state.taskMap.get(Number(id));
+      const task = state.taskMap.get(taskIdFromText(id));
       if (task?.node_id) return `${taskLabel(task)} → ${task.node_id}（${task.gpu_count} 卡）`;
       return taskLabel(task) || `#${id}`;
     });
@@ -2520,7 +2526,7 @@ function handleBootHash() {
   if (state.bootHashHandled) return;
   state.bootHashHandled = true;
   const match = /^#task-(\d+)$/.exec(location.hash);
-  if (match) openTaskDetail(Number(match[1]));
+  if (match) openTaskDetail(taskIdFromText(match[1]));
 }
 
 /* -------------------- Event Wiring -------------------- */
@@ -2625,7 +2631,7 @@ els.tasksBody.addEventListener("keydown", (event) => {
   const row = event.target.closest("tr[data-open-detail]");
   if (!row || event.target !== row) return;
   event.preventDefault();
-  openTaskDetail(Number(row.dataset.openDetail));
+  openTaskDetail(taskIdFromText(row.dataset.openDetail));
 });
 
 els.queueList.addEventListener("keydown", (event) => {
@@ -2633,7 +2639,7 @@ els.queueList.addEventListener("keydown", (event) => {
   const item = event.target.closest("li[data-open-detail]");
   if (!item || event.target !== item) return;
   event.preventDefault();
-  openTaskDetail(Number(item.dataset.openDetail));
+  openTaskDetail(taskIdFromText(item.dataset.openDetail));
 });
 
 // Delegated "open detail" for rows, GPU tiles, queue items, chips and timeline bars.
@@ -2642,7 +2648,7 @@ document.addEventListener("click", (event) => {
   if (!target) return;
   const interactive = event.target.closest("button, a, input, select, label");
   if (interactive && interactive !== target) return;
-  openTaskDetail(Number(target.dataset.openDetail));
+  openTaskDetail(taskIdFromText(target.dataset.openDetail));
 });
 
 // Cross-highlight the same task across tiles, timeline, queue and table.
