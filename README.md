@@ -1,23 +1,17 @@
 # mini-ai-computing-platform
 Mini AI Computing Platform（迷你智算平台）— GPU 任务管理与调度平台，爱诗科技 7 天开放式项目
 
-## Kubernetes GPU 任务
+首次体验可直接在本机运行。用 Python 和浏览器就能完成 6 个验收场景，无需真实 GPU 或 Kubernetes 集群。先启动服务，再依次提交 4 卡、2 卡、1 卡任务，观察资源释放后队列如何自动补位。
 
-集群模式把每次提交转换为一个 `batch/v1` Job。页面和 API 继续接受任务名称和 1–4 张 GPU 的申请。默认负载运行 `nvidia-smi -L`，可在 Pod 日志中核对容器可见的设备。部署清单包含两个无状态 API 副本、ClusterIP Service 和访问 Job、Pod、Node 所需的 RBAC。[集群部署与验收步骤](docs/kubernetes.md) · [单卡 Job 示例](examples/kubernetes/gpu-job.yaml)
-
-在没有集群的开发机上，按下节安装依赖后即可编译、测试并启动本地模拟模式。Kubernetes 接口测试使用替代的 API 响应，覆盖真实客户端发出的 Job、GPU 声明、幂等重试、状态转换和资源统计。
-
-```bash
-python -m compileall -q app tests
-python -m pytest -q
-kubectl kustomize deploy/kubernetes
-```
+[本地启动](#本地模拟运行) · [页面验收](#页面验收) · [运行测试](#运行测试) · [交付文档](#项目文档) · [核心 PR](#关键评审与验证记录)
 
 ## 本地模拟运行
 
-在仓库根目录运行以下命令。已验证环境为 Windows、Python 3.12.4 和 SQLite 3.45.3。SQLite 随 Python 提供。
+已验证环境为 Windows、Python 3.12.4 和 SQLite 3.45.3。SQLite 随 Python 提供。首次使用 Git 获取项目时执行以下命令，已有仓库可直接在根目录创建虚拟环境。
 
 ```bash
+git clone https://github.com/lijiaming-boop/mini-ai-computing-platform.git
+cd mini-ai-computing-platform
 python -m venv .venv
 ```
 
@@ -32,31 +26,20 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 如需独立演示库，可在启动前设置环境变量 `PLATFORM_DB_PATH`，相对路径以仓库根目录为基准。例如在 PowerShell 中执行 `$env:PLATFORM_DB_PATH = "data/demo.sqlite3"`，在 Bash 中执行 `export PLATFORM_DB_PATH=data/demo.sqlite3`。选用新文件可从空集群开始演示。重启时使用同一文件，服务会校验已保存的任务与节点占用，并按原任务 ID 接续队列。
 
-## 模拟模式多副本运行
-
-为这个模拟集群准备一个 PostgreSQL 数据库，给应用账号授予目标 schema 的建表、建索引和读写权限。所有 API 副本使用同一主库、同一 schema、相同的节点容量与调度策略。在每个副本设置 `PLATFORM_DATABASE_URL` 后启动同一条 Uvicorn 命令。PowerShell 示例使用本机已配置认证的账号。
-
-```powershell
-$env:PLATFORM_DATABASE_URL = "postgresql://scheduler@localhost/platform"
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-在第二个终端设置相同的变量，改用 `--port 8001` 即可向两个独立进程交替发送请求。跨主机部署时将地址指向同一个可写 PostgreSQL 服务。连接失败会报告错误。首次连接空库会创建空集群。从已有 SQLite 集群切换时，需先停止旧服务写入，迁移任务、提交去重键、卡号分配及 ID 序列，再让所有副本统一接流量。
-
-`POST /api/tasks` 接受可选的 `Idempotency-Key` 请求头，可用 UUID。一次逻辑提交及其重试应使用同一个键。相同键和相同参数返回原 ID 的当前任务记录；更换参数会返回 409。省略键时每次请求都创建新任务。页面在当前页面内重试相同提交时会复用键，成功后再次提交则创建新任务。完成和取消按任务 ID 去重，终态动作可直接重试。
-
 ## 页面验收
 
 | 在空集群中依次操作 | 页面应显示的结果 |
 | --- | --- |
 | 提交 A，申请 4 卡 | A 在 `node-a` 运行，节点空闲量分别为 0、2。 |
 | 提交 B，申请 2 卡 | B 在 `node-b` 运行，两节点都已用满。 |
-| 提交 C，申请 1 卡 | C 为 `QUEUED`，当前节点为空，页面解释排队原因。 |
+| 提交 C，申请 1 卡 | C 为 `QUEUED`，详情中分配节点为 `—`，接口 `node_id` 为 `null`。列表中的“预计”节点仅供参考，C 尚未占卡。 |
 | 停止服务，用原命令和数据库路径重新启动并刷新页面 | A、B 的运行节点以及 C 的 ID 和排队状态均可复查。 |
 | 完成 A | C 自动在 `node-a` 运行，节点空闲量变为 3、0。 |
-| 通过 API 文档对 A 再执行一次完成 | 返回 A 的原终态记录，C 继续占用 1 卡。 |
+| 在 `/docs` 展开 `POST /api/tasks/{id}/complete`，点 `Try it out`，填 A 的 ID 并点 `Execute` | 返回 A 的原终态记录，C 继续占用 1 卡。 |
 | 取消 C | C 为 `CANCELED`，节点空闲量变为 4、0。 |
 | 申请 5 卡 | 表单显示 HTTP 422 和合法 GPU 数量范围，任务列表保持原样。 |
+
+取消排队任务、重复取消及非法输入等完整步骤见[六个必测场景](docs/REQUIREMENTS.md#3-六个必测场景)。
 
 ## 架构与技术栈
 
@@ -83,11 +66,22 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 在仓库根目录激活上述虚拟环境后执行以下命令。测试使用独立的临时数据库，覆盖调度、状态转换、并发争卡、查询快照、补位失败回滚，以及重新打开同一数据库后的队列顺序。
 
 ```bash
+python -m compileall -q app tests
 python -m pytest -q
 python -m pytest -q -s tests/test_scheduler_workloads.py
 ```
 
-第二条命令用相同的到达与释放时刻回放生产调度函数。图表给出各策略从任务到达到启动的等待轮数，每轮先合并释放与到达事件，再调度一次。
+未设置 `TEST_DATABASE_URL` 时，全套 Python 测试的预期结果是 **60 项通过、3 项跳过**。跳过的 3 项需要独立的 PostgreSQL 测试库。配置完成后再次运行 `python -m pytest -q`，预期 **63 项通过**。
+
+前端调度模型另有 10 项 JavaScript 测试，需要支持 `node --test` 的 Node.js（已验证 v24.15.0）。在仓库根目录执行以下命令。
+
+```bash
+node --test tests/js/scheduler_model.test.js
+```
+
+### 调度负载回放
+
+`tests/test_scheduler_workloads.py` 用相同的到达与释放时刻回放生产调度函数。图表给出各策略从任务到达到启动的等待轮数，每轮先合并释放与到达事件，再调度一次。
 
 ![两组混合负载下三种 GPU 调度策略的等待轮数，完整数值见下表](docs/gpu-scheduling-wait-times.svg)
 
@@ -100,7 +94,30 @@ python -m pytest -q -s tests/test_scheduler_workloads.py
 
 第一组先启动一个运行 5 轮的 3 卡任务，第 1 轮加入 4 卡任务，第 1–12 轮每轮再加入两个运行 3 轮的 1 卡任务。第二组让 4 卡节点先被占用 6 轮，在 4 卡任务持续到达期间提交一个 1 卡任务，另一台节点有空卡。完整测试还覆盖碎片回收、取消队首、并发提交与幂等释放、旧库迁移和启动时切换策略。
 
-跨进程测试使用独立的 PostgreSQL 测试库。将 `TEST_DATABASE_URL` 设为测试库的连接 URL，再运行 `python -m pytest -q tests/test_replicas.py`。测试会在临时 schema 中启动两个 Uvicorn 进程，验证争卡、幂等重试、读快照与数据库会话中断后的事务回滚。
+## 模拟模式多副本运行
+
+为模拟集群准备一个 PostgreSQL 数据库，给应用账号授予目标 schema 的建表、建索引和读写权限。若旧版分配表的任务 ID 仍为 INTEGER，首次启动还需要修改该表的权限。所有 API 副本使用同一主库、同一 schema、相同的节点容量与调度策略。在每个副本设置 `PLATFORM_DATABASE_URL` 后启动同一条 Uvicorn 命令。PowerShell 示例使用本机已配置认证的账号。
+
+```powershell
+$env:PLATFORM_DATABASE_URL = "postgresql://scheduler@localhost/platform"
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+在第二个终端设置相同的变量，改用 `--port 8001` 即可向两个独立进程交替发送请求。跨主机部署时将地址指向同一个可写 PostgreSQL 服务。连接失败会报告错误。首次连接空库会创建空集群。从已有 SQLite 集群切换时，需先停止旧服务写入，迁移任务、提交去重键、卡号分配及 ID 序列，再让所有副本统一接流量。
+
+`POST /api/tasks` 接受可选的 `Idempotency-Key` 请求头，可用 UUID。一次逻辑提交及其重试应使用同一个键。相同键和相同参数返回原 ID 的当前任务记录；更换参数会返回 409。省略键时每次请求都创建新任务。页面在当前页面内重试相同提交时会复用键，成功后再次提交则创建新任务。完成和取消按任务 ID 去重，终态动作可直接重试。
+
+跨进程测试使用独立的 PostgreSQL 测试库。将 `TEST_DATABASE_URL` 设为测试库的连接 URL，确认测试账号能创建和删除临时 schema，再运行 `python -m pytest -q tests/test_replicas.py`。测试会在临时 schema 中启动两个 Uvicorn 进程，验证争卡、幂等重试、读快照与数据库会话中断后的事务回滚。
+
+## Kubernetes GPU 任务
+
+集群模式把每次提交转换为一个 `batch/v1` Job。页面和 API 继续接受任务名称和 1–4 张 GPU 的申请。默认负载运行 `nvidia-smi -L`，可在 Pod 日志中核对容器可见的设备。部署清单包含两个无状态 API 副本、ClusterIP Service 和访问 Job、Pod、Node 所需的 RBAC。[集群部署与验收步骤](docs/kubernetes.md) · [单卡 Job 示例](examples/kubernetes/gpu-job.yaml)
+
+Python 测试使用替代的 API 响应验证 Job、GPU 声明、幂等重试、状态转换和资源统计。安装了 `kubectl` 后，还可以在本地渲染部署清单。此命令只输出 YAML，实际部署与单卡验收需要具备相应资源和权限的集群。
+
+```bash
+kubectl kustomize deploy/kubernetes
+```
 
 ## 已知限制
 
