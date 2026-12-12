@@ -192,7 +192,8 @@ app/
 deploy/kubernetes/       API Deployment、Service、RBAC 与 Kustomize
 examples/kubernetes/     单卡 Job 示例
 tests/                   API、并发、多副本、恢复、调度、集群和页面验收
-docs/                    架构、历史决策、需求与集群部署说明
+benchmarks/              调度、存储、就绪检查、Job 生命周期与控制台回放脚本
+docs/                    需求与验收、架构、集群部署、AI 使用说明及调度对比图
 data/                    本地 SQLite 运行时目录，由应用按需创建
 ```
 

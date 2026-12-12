@@ -15,7 +15,7 @@ kubectl kustomize deploy/kubernetes
 
 ## 本地模拟运行
 
-在本分支的仓库根目录运行以下命令。已验证环境为 Windows、Python 3.12.4 和 SQLite 3.45.3。SQLite 随 Python 提供。
+在仓库根目录运行以下命令。已验证环境为 Windows、Python 3.12.4 和 SQLite 3.45.3。SQLite 随 Python 提供。
 
 ```bash
 python -m venv .venv
@@ -28,7 +28,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-启动日志会打印数据库绝对路径。新环境默认使用仓库下的 `data/platform.sqlite3`。若默认文件尚未创建且已有 Day 1 的 `data/app.db`，服务会继续打开旧库。运行用户需要能写入数据目录。[GPU 任务管理页面](http://127.0.0.1:8000/) · [交互式 API 文档](http://127.0.0.1:8000/docs)
+启动日志会打印数据库绝对路径。新环境默认使用仓库下的 `data/platform.sqlite3`。若默认文件尚未创建且已有旧版 `data/app.db`，服务会继续打开旧库。运行用户需要能写入数据目录。[GPU 任务管理页面](http://127.0.0.1:8000/) · [交互式 API 文档](http://127.0.0.1:8000/docs)
 
 如需独立演示库，可在启动前设置环境变量 `PLATFORM_DB_PATH`，相对路径以仓库根目录为基准。例如在 PowerShell 中执行 `$env:PLATFORM_DB_PATH = "data/demo.sqlite3"`，在 Bash 中执行 `export PLATFORM_DB_PATH=data/demo.sqlite3`。选用新文件可从空集群开始演示。重启时使用同一文件，服务会校验已保存的任务与节点占用，并按原任务 ID 接续队列。
 
@@ -45,7 +45,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 `POST /api/tasks` 接受可选的 `Idempotency-Key` 请求头，可用 UUID。一次逻辑提交及其重试应使用同一个键。相同键和相同参数返回原 ID 的当前任务记录；更换参数会返回 409。省略键时每次请求都创建新任务。页面在当前页面内重试相同提交时会复用键，成功后再次提交则创建新任务。完成和取消按任务 ID 去重，终态动作可直接重试。
 
-### 页面验收
+## 页面验收
 
 | 在空集群中依次操作 | 页面应显示的结果 |
 | --- | --- |
@@ -58,11 +58,11 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 | 取消 C | C 为 `CANCELED`，节点空闲量变为 4、0。 |
 | 申请 5 卡 | 表单显示 HTTP 422 和合法 GPU 数量范围，任务列表保持原样。 |
 
-### 架构与技术栈
+## 架构与技术栈
 
-- **页面与接口**　一个 FastAPI 进程提供原生 HTML、CSS、JavaScript 和七个 JSON 接口。表单通过同源 HTTP 请求提交，页面随后用一次 `GET /api/overview` 同步更新任务表和节点卡片。
+- **页面与接口**　一个 FastAPI 进程提供原生 HTML、CSS、JavaScript 和七个 JSON 接口。前端无需构建，后端用同一套模型校验请求并生成接口文档。表单通过同源 HTTP 请求提交，页面随后用一次 `GET /api/overview` 同步更新任务表和节点卡片。
 - **任务与调度**　提交、完成和取消在同一个写事务中更新状态、释放或分配 GPU，并重新调度等待队列。本地 SQLite 使用 `BEGIN IMMEDIATE`，多副本通过 PostgreSQL 事务级 advisory lock 协调。
-- **存储**　`tasks` 保存状态、节点、提交去重键与 UTC 时间戳，`gpu_allocations` 保存运行任务的节点与卡号，主键 `(node_id, gpu_id)` 保证整卡独占。首次打开旧版数据库时，系统按任务 ID 顺序为运行任务补齐卡号，保留原节点和时间戳。总览在同一快照中读取任务和节点余量。依赖版本见 [requirements.txt](requirements.txt)。
+- **存储**　本地使用 SQLite 文件即可在重启后恢复任务和队列，跨主机的 API 副本通过 PostgreSQL 共享状态。`tasks` 保存状态、节点、提交去重键与 UTC 时间戳，`gpu_allocations` 保存运行任务的节点与卡号，主键 `(node_id, gpu_id)` 保证整卡独占。首次打开旧版数据库时，系统按任务 ID 顺序为运行任务补齐卡号，保留原节点和时间戳。总览在同一快照中读取任务和节点余量。依赖版本见 [requirements.txt](requirements.txt)。
 
 ### GPU 调度策略
 
@@ -78,7 +78,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 **节点与卡号选择。** 对可启动的任务，三个策略都选择放入后可分配余量最少的节点，平局按节点名。节点内优先使用最小的足够长的连续空闲段，从低编号端取卡，保留较长的空闲段。如果单段不足，先取最长段，再为剩余需求选段，尽量减少一次分配跨越的段数。卡号表示模拟节点中的逻辑位置。任务接口的 `gpu_ids` 返回实际分配的卡号，`/api/overview` 返回 `scheduling_policy`。节点的 `free` 包含所有空闲卡，`available_to_new` 表示此刻新任务可用的卡数。
 
-### 运行测试
+## 运行测试
 
 在仓库根目录激活上述虚拟环境后执行以下命令。测试使用独立的临时数据库，覆盖调度、状态转换、并发争卡、查询快照、补位失败回滚，以及重新打开同一数据库后的队列顺序。
 
@@ -102,15 +102,15 @@ python -m pytest -q -s tests/test_scheduler_workloads.py
 
 跨进程测试使用独立的 PostgreSQL 测试库。将 `TEST_DATABASE_URL` 设为测试库的连接 URL，再运行 `python -m pytest -q tests/test_replicas.py`。测试会在临时 schema 中启动两个 Uvicorn 进程，验证争卡、幂等重试、读快照与数据库会话中断后的事务回滚。
 
-### 已知限制
+## 已知限制
 
 模拟模式使用两台固定节点的六张逻辑 GPU，任务结束时间由用户决定。Kubernetes 模式使用 Pod 请求量展示分配，具体设备信息和实际负载可在工作负载日志中核对。
 
-### 项目文档
+## 项目文档
 
-[需求与验收场景](docs/REQUIREMENTS.md) · [最终决策](docs/DECISIONS.md) · [架构、数据流与接口](docs/ARCHITECTURE.md) · [讲解：边界、调度与并发](docs/WALKTHROUGH.md) · [开发计划](docs/DEVELOPMENT_PLAN.md) · [AI 工具使用说明](docs/AI_USAGE.md)
+[需求与六个验收场景](docs/REQUIREMENTS.md) · [架构、数据流与接口](docs/ARCHITECTURE.md) · [Kubernetes 设计与部署](docs/kubernetes.md) · [单卡 Job 示例](examples/kubernetes/gpu-job.yaml) · [AI 工具使用说明](docs/AI_USAGE.md)
 
-### 关键评审与验证记录
+## 关键评审与验证记录
 
 | PR | 合并提交 | 改动范围与验证摘要 |
 | --- | --- | --- |
@@ -119,8 +119,6 @@ python -m pytest -q -s tests/test_scheduler_workloads.py
 | [#6 模拟事务补位反馈](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/6) | `f9545ce` | 完成与取消在同一写事务返回 `Task-Previous-Status` 和 `Task-Started-Ids`；8 并发 40 轮复测（`benchmarks/transaction_feedback.py`）首次补位 `40/40`、幂等重试 `280/280`，63 项 pytest 与 10 项 JS 测试通过。 |
 | [#7 K8s 收尾状态与启动时间](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/7) | `a77f8ee` | 新增 `FINISHING` 收尾态、按控制器属主 UID 关联 Pod 并持久化 `started-at` 注解；1,000 轮回放（`benchmarks/job_lifecycle.py`）收尾识别与清理后启动时间保留均为 `1,000/1,000`，63 项 pytest 与 10 项 JS 测试通过。 |
 | [#8 深度就绪检查](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/8) | `19ca670` | 模拟 `/readyz` 改为写事务校验并禁止运行期自动建库，K8s `/readyz` 核验命名空间与 Job `create/get/patch` 权限并更新 RBAC；8 并发缺库故障注入（`benchmarks/readiness.py`）`40/40` 返回 503，63 项 pytest 与 10 项 JS 测试通过。 |
-| [#9 数据库时钟与 64 位 ID](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/9) | `e00e5b5` | PostgreSQL 时间改取数据库单调时钟、分配表外键升 `BIGINT`、API 从 `2^53` 起输出十进制字符串 ID；真库边界压测（`benchmarks/postgres_ids.py`）`32/32` 大 ID 成功创建且互异，63 项 pytest 与 10 项 JS 测试通过。 |
+| [#9 数据库时钟与 64 位 ID](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/9) | `e00e5b5` | PostgreSQL 使用数据库时钟并以任务已有时间戳为下限，分配表外键升为 `BIGINT`，API 从 `2^53` 起输出十进制字符串 ID。真库边界压测（`benchmarks/postgres_ids.py`）`32/32` 大 ID 成功创建且互异，63 项 pytest 与 10 项 JS 测试通过。 |
 | [#10 预测复用与卡位依赖](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/10) | `b206937` | 稳定快照复用调度推演并按卡位前任任务解释接续依赖、按 API `gpu_ids` 显示实际占卡；Chrome 压测（`benchmarks/projection_clock.py`）每 180 次 `tick()` 推演调用由 `180` 降至 `0`，63 项 pytest 与 10 项 JS 测试通过。 |
 | [#11 视图拆分与交互竞态](https://github.com/lijiaming-boop/mini-ai-computing-platform/pull/11) | `a63bd86` | 将 2,765 行 `app.js` 拆分为 4 个脚本，按请求体维护幂等键并丢弃过期详情响应；Chrome 40 轮交错回放（`benchmarks/console_retries.py`）键复用、保留新草稿与详情保最新均为 `40/40`，63 项 pytest 与 10 项 JS 测试通过。 |
-
-历史设计记录见 [需求讨论](docs/REQUIREMENTS_DISCUSSION.md)、[C++ 可行性评估](docs/CPP_EVALUATION.md) 和 [C++ 与 Python 对比](docs/CPP_VS_PYTHON.md)。
